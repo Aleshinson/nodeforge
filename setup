@@ -311,65 +311,53 @@ _node_assets_dir() {
   echo "${d:-${NODE_DIR}/xray-assets}"
 }
 
-# compose_add_volume "host:container" — добавляет том именно в сервис remnanode
-# (и убирает этот же том из других сервисов, если он туда попал ошибочно). С бэкапом.
+# compose_add_volume "host:container" — добавляет том в сервис ноды: дописывает в его
+# блок volumes:, а без блока (так пишет compose установщик GHOST OS) создаёт блок в конце
+# сервиса. Уже стоящий том не дублирует. В файл ложится только то, что прошло
+# `docker compose config`; оригинал остаётся в docker-compose.yml.bak.
 compose_add_volume() {
   require_node || return 1
-
-  local mapping="$1"
-  local f="${NODE_DIR}/docker-compose.yml"
-  local tmp
-  local rc=0
-
+  local mapping="$1" f="${NODE_DIR}/docker-compose.yml" tmp rc=0
   tmp="$(mktemp)"
-
   awk -v map="$mapping" -v service="$NODE_SERVICE" '
-    BEGIN{
-      in_service=0
-      in_vol=0
-      has=0
-      inserted=0
+    function flush_hold() { printf "%s", hold; hold = "" }
+    function emit()       { print "      - " map; done = 1 }
+    function close_vol()  { if (in_vol && !done) emit(); in_vol = 0 }
+    function close_service() {
+      close_vol()
+      if (in_service && !have_vol) { print "    volumes:"; emit() }
+      flush_hold(); in_service = 0
     }
-
-    $0 ~ ("^  " service ":[[:space:]]*$") {
-      in_service=1
+    /^[^ ]/ { top = $0 }
+    top ~ /^services:/ && $0 ~ ("^  " service ":[[:space:]]*$") { print; in_service = 1; seen = 1; next }
+    # Пустые строки и комментарии придерживаем: новый том встанет к своим.
+    in_service && /^[[:space:]]*(#|$)/ { hold = hold $0 ORS; next }
+    in_service && $0 !~ /^   / { close_service() }
+    in_service && /^    volumes:/ {
+      if ($0 !~ /^    volumes:[[:space:]]*$/) { bad = 1; exit 3 }
+      flush_hold(); print; in_vol = 1; have_vol = 1; next
     }
-
-    in_service && /^[^ ]/ {
-      if (!inserted && !has) print "      - " map
-      in_service=0
-      in_vol=0
-      inserted=1
-    }
-
-    in_service && /^    volumes:[[:space:]]*$/ {
-      in_vol=1
-    }
-
-    in_service && in_vol && $0=="      - " map {
-      has=1
-    }
-
-    in_service && in_vol && /^    [^ ]/ && !/^    volumes:/ {
-      if (!has) print "      - " map
-      inserted=1
-      in_vol=0
-    }
-
+    in_vol && /^    [^ ]/ { close_vol() }
+    in_vol && $0 == "      - " map { done = 1 }
+    in_service { flush_hold() }
     { print }
-
-    END{
-      if (in_service && in_vol && !has)
-        print "      - " map
-    }
+    END { if (bad) exit 3; close_service(); if (!seen) exit 4 }
   ' "$f" >"$tmp" || rc=$?
-
-  if [ $rc -ne 0 ]; then
+  case "$rc" in
+    0) ;;
+    3) rm -f "$tmp"; err "В ${f} блок volumes: сервиса ${NODE_SERVICE} записан в одну строку — правь вручную."; return 1 ;;
+    4) rm -f "$tmp"; err "В ${f} не найден сервис '${NODE_SERVICE}:' под services:."; return 1 ;;
+    *) rm -f "$tmp"; err "Не удалось обработать ${f} (awk вернул ${rc})."; return "$rc" ;;
+  esac
+  if cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
+  if ! docker compose --project-directory "$NODE_DIR" -f "$tmp" config -q; then
     rm -f "$tmp"
-    return $rc
+    err "После правки compose не проходит 'docker compose config' — файл не тронут."
+    return 1
   fi
-
-  mv "$tmp" "$f"
+  cp -a "$f" "${f}.bak"
+  cat "$tmp" >"$f"
+  rm -f "$tmp"
 }
  
 # compose_set_env "KEY" "VALUE" — ставит `- KEY=VALUE` в environment: сервиса ноды:

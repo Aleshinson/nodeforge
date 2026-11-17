@@ -488,13 +488,68 @@ class OwnNodeTests(BashCase):
 
     def test_ru_block_volume_lands_in_the_node_service(self):
         node, _ = self.stack()
-        result = self.bash('D="$1"; require_node() { NODE_DIR="$D"; NODE_SERVICE=remnanode; }; '
+        result = self.bash('D="$1"; require_node() { NODE_DIR="$D"; NODE_SERVICE=remnanode; }; docker() { :; }; '
                            'compose_add_volume "/opt/remnanode/xray-assets:/usr/local/share/xray"', node)
         self.assert_ok(result)
         text = (node / "docker-compose.yml").read_text()
         node_part = text[text.index("  remnanode:"):]
         self.assertIn("      - /opt/remnanode/xray-assets:/usr/local/share/xray", node_part)
         self.assertEqual(text.count("xray-assets"), 1)
+
+    LOGS = "/var/log/remnanode:/var/log/remnanode"
+    # Так compose пишет установщик GHOST OS: блока volumes: нет, сервис — последний в файле.
+    GHOST_COMPOSE = NL.join(["services:", "  remnanode:", "    container_name: remnanode",
+                             "    image: remnawave/node@sha256:abc", "    network_mode: host",
+                             "    environment:", '      NODE_PORT: "2222"', '      SECRET_KEY: "x"', ""])
+
+    def add_volume(self, text, docker="echo DOCKER:$*"):
+        node = self.base / "remnanode"
+        node.mkdir(exist_ok=True)
+        compose = node / "docker-compose.yml"
+        if text is not None:
+            put(compose, text)
+        result = self.bash('D="$1"; require_node() { NODE_DIR="$D"; NODE_SERVICE=remnanode; }; '
+                           'docker() { ' + docker + '; }; compose_add_volume "$2"', node, self.LOGS)
+        return result, compose
+
+    def test_volume_block_is_created_when_the_node_service_has_none(self):
+        result, compose = self.add_volume(self.GHOST_COMPOSE)
+        self.assert_ok(result)
+        self.assertIn("DOCKER:compose", result.stdout)
+        self.assertEqual(compose.read_text(), self.GHOST_COMPOSE + NL.join(["    volumes:", "      - " + self.LOGS, ""]))
+        self.assertEqual((compose.parent / "docker-compose.yml.bak").read_text(), self.GHOST_COMPOSE)
+
+    def test_second_run_changes_nothing(self):
+        result, compose = self.add_volume(self.GHOST_COMPOSE)
+        self.assert_ok(result)
+        first = compose.read_text()
+        again, _ = self.add_volume(None)
+        self.assert_ok(again)
+        self.assertNotIn("DOCKER:", again.stdout)
+        self.assertEqual(compose.read_text(), first)
+
+    def test_new_volume_block_stays_inside_the_node_service(self):
+        text = NL.join(["services:", "  remnanode:", "    image: remnawave/node", "    environment:",
+                        "      - NODE_PORT=2222", "", "  other:", "    image: nginx", ""])
+        result, compose = self.add_volume(text)
+        self.assert_ok(result)
+        self.assertEqual(compose.read_text(), NL.join([
+            "services:", "  remnanode:", "    image: remnawave/node", "    environment:", "      - NODE_PORT=2222",
+            "    volumes:", "      - " + self.LOGS, "", "  other:", "    image: nginx", ""]))
+
+    def test_existing_volume_block_gets_one_more_line(self):
+        text = NL.join(["services:", "  remnanode:", "    volumes:", "      - /a:/a", "    network_mode: host", ""])
+        result, compose = self.add_volume(text)
+        self.assert_ok(result)
+        self.assertEqual(compose.read_text(), NL.join([
+            "services:", "  remnanode:", "    volumes:", "      - /a:/a", "      - " + self.LOGS,
+            "    network_mode: host", ""]))
+
+    def test_compose_that_fails_the_check_is_not_written(self):
+        result, compose = self.add_volume(self.GHOST_COMPOSE, docker="return 1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(compose.read_text(), self.GHOST_COMPOSE)
+        self.assertFalse((compose.parent / "docker-compose.yml.bak").exists())
 
     def test_nginx_config_is_understood_by_items_h_and_j(self):
         _, inspect = self.stack()
