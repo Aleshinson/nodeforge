@@ -10,8 +10,8 @@ set -o pipefail
  
 # Откуда брать свежую версию (raw-ссылка на GitHub). Можно переопределить через env.
 UPDATE_URL="${UPDATE_URL:-https://raw.githubusercontent.com/Aleshinson/nodeforge/main/setup}"
-# Целевая версия nginx для апгрейда (1.30.1 закрывает CVE из 1.28; 1.30.2 — ещё свежее).
-NGINX_TARGET="${NGINX_TARGET:-1.30.1}"
+# Целевая версия nginx: 1.30.7 закрывает CVE-2026-123007 (RCE через HTTP/2) и весь бюллетень nginx от 18.11.2026.
+NGINX_TARGET="${NGINX_TARGET:-1.30.7}"
 # Ветка/тег репозитория node-accelerator (для прода можно зафиксировать тег: NA_REF=v2.1).
 NA_REF="${NA_REF:-main}"
 # Путь к самому скрипту (для самообновления).
@@ -2266,45 +2266,66 @@ EOB
   nginx_upsert_location "$path" "$block"
 }
  
-# ----- 10) nginx 1.28 -> NGINX_TARGET (с проверкой версии и вопросом) -----
+# Версия nginx в запущенном remnawave-nginx («1.30.6»); пусто, если контейнер не запущен.
+_nginx_running_version() {
+  docker exec remnawave-nginx nginx -v 2>&1 | grep -oE '[0-9]+[.][0-9]+[.][0-9]+' | head -n1 || true
+}
+
+# ----- 9) nginx → NGINX_TARGET, если запущенная версия старее (с проверкой конфига и вопросом) -----
+# Тянется и пересоздаётся ТОЛЬКО nginx: общий «docker compose pull» заодно обновил бы
+# remnawave/node:latest, а свежая нода (Xray 26.9.8+) рвёт REALITY клиентам без ML-KEM.
 block_nginx_upgrade() {
-  local f cur target rc=0
+  local f curtag cur target svc mounts now rc=0
   require_node || return 1
   f="${NODE_DIR}/docker-compose.yml"
   info "Стек ноды найден: ${f}"
- 
-  cur="$(grep -oE 'image:[[:space:]]*nginx:[0-9.]+' "$f" | grep -oE '[0-9.]+$' | head -n1 || true)"
-  if [ -z "$cur" ]; then
+
+  curtag="$(grep -oE 'image:[[:space:]]*nginx:[0-9][0-9.]*' "$f" | grep -oE 'nginx:[0-9.]+' | head -n1 || true)"
+  if [ -z "$curtag" ]; then
     warn "В ${f} не нашёл строку 'image: nginx:<версия>' — проверь образ вручную."
     return 1
   fi
-  log "Текущая версия nginx в compose: ${cur}"
-  case "$cur" in
-    1.28*) : ;;
-    *) log "Версия не 1.28 (сейчас ${cur}) — менять не нужно."; return 0 ;;
-  esac
- 
-  warn "В nginx 1.28 найдены уязвимости (CVE). Рекомендуется обновить."
+  cur="$(_nginx_running_version)"
+  log "nginx: в compose ${curtag}, запущен ${cur:-не запущен}"
+  if [ -n "$cur" ] && ! _version_older "$cur" "$NGINX_TARGET"; then
+    log "Версия ${cur} не старше ${NGINX_TARGET} — менять не нужно."
+    return 0
+  fi
+
+  warn "nginx ${cur:-?} уязвим (CVE-2026-123007 — RCE через HTTP/2, бюллетень 18.11.2026). Нужен ${NGINX_TARGET} или новее."
   ask target "Целевая версия nginx" "$NGINX_TARGET"
-  if ! confirm "Поменять nginx ${cur} → ${target} и пересоздать контейнер?"; then
+  if ! confirm "Поменять ${curtag} → nginx:${target} и пересоздать только nginx?"; then
     warn "Отменено — образ не тронут."
     return 0
   fi
- 
-  cp -a "$f" "${f}.bak"
-  sed -i -E "s#nginx:${cur//./\\.}#nginx:${target}#g" "$f"
-  log "Образ в compose обновлён на nginx:${target} (бэкап: ${f}.bak). Тяну и пересоздаю."
-  ( cd "$NODE_DIR" && docker compose pull && docker compose up -d ) || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    err "pull/up не удался (возможно, нет такого тега). Откатываю compose."
-    cp -a "${f}.bak" "$f"
-    ( cd "$NODE_DIR" && docker compose up -d ) || true
+
+  if ! docker pull -q "nginx:${target}" >/dev/null; then
+    err "Не скачал nginx:${target} (нет такого тега?). Ничего не менял."
     return 1
   fi
+  # Конфиг ноды проверяется новым образом до замены: те же файлы, только чтение.
+  mounts="$(docker inspect -f '{{range .Mounts}}-v {{.Source}}:{{.Destination}}:ro {{end}}' remnawave-nginx 2>/dev/null || true)"
+  # shellcheck disable=SC2086  # список -v должен развалиться на отдельные аргументы
+  if ! docker run --rm --network host $mounts --entrypoint nginx "nginx:${target}" -t >/dev/null 2>&1; then
+    err "Конфиг ноды не проходит nginx -t на nginx:${target}. Ничего не менял."
+    return 1
+  fi
+
+  svc="$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.service" }}' remnawave-nginx 2>/dev/null || true)"
+  svc="${svc:-remnawave-nginx}"
+  cp -a "$f" "${f}.bak"
+  sed -i "s#${curtag}#nginx:${target}#" "$f"
+  log "Образ в compose: nginx:${target} (бэкап: ${f}.bak). Пересоздаю только ${svc}."
+  ( cd "$NODE_DIR" && docker compose up -d --no-deps "$svc" ) || rc=$?
   sleep 2
-  local now
-  now="$(docker inspect -f '{{.Config.Image}}' remnawave-nginx 2>/dev/null || true)"
-  log "Готово. Контейнер remnawave-nginx на образе: ${now:-неизвестно}"
+  now="$(_nginx_running_version)"
+  if [ "$rc" -ne 0 ] || [ "$now" != "$target" ]; then
+    err "nginx не поднялся на ${target} (сейчас ${now:-не запущен}). Откатываю compose."
+    cp -a "${f}.bak" "$f"
+    ( cd "$NODE_DIR" && docker compose up -d --no-deps "$svc" ) || true
+    return 1
+  fi
+  log "Готово. remnawave-nginx: nginx ${now}."
 }
  
 # ----- t) Версия ноды: откат remnanode на нужную версию -----
@@ -6253,12 +6274,11 @@ if [ -f "$f" ]; then
   else
     info "SNI_VERIFICATION: ${sni:-не задана (по умолчанию false)}"
   fi
-  img="$(docker inspect -f '{{.Config.Image}}' remnawave-nginx 2>/dev/null)"
-  case "$img" in
-    nginx:1.28*)
-      _a_warn "nginx ${img#nginx:} — в 1.28 есть CVE"
-      _a_fix "Обновить nginx ${img#nginx:} → ${NGINX_TARGET} (пересоздание nginx)" 1 block_nginx_upgrade ;;
-  esac
+  img="$(_nginx_running_version)"
+  if [ -n "$img" ] && _version_older "$img" "$NGINX_TARGET"; then
+    _a_warn "nginx ${img} старше ${NGINX_TARGET}: уязвим (CVE-2026-123007, RCE через HTTP/2)"
+    _a_fix "Обновить nginx ${img} → ${NGINX_TARGET} (пересоздаётся только nginx)" 1 block_nginx_upgrade
+  fi
 }
 
 # ============================================================================
@@ -8068,7 +8088,7 @@ ${BOLD}${CYN}══════════════════════�
    ${BOLD}${GRN} r)${RST} gRPC            ${GRY}— location в nginx (сокет xrgrpc)${RST}
    ${BOLD}${GRN} h)${RST} Свой API-сайт   ${GRY}— 7 вариантов на выбор, полная замена сайта с бэкапом${RST}
    ${BOLD}${GRN} j)${RST} HTTP + HSTS     ${GRY}— 301 на 80, TLS 1.2/1.3, HSTS, открыть 80/tcp${RST}
-   ${BOLD}${CYN} 9)${RST} nginx 1.28 → ${WHT}${NGINX_TARGET}${RST}  ${GRY}— проверит версию и спросит${RST}
+   ${BOLD}${CYN} 9)${RST} nginx → ${WHT}${NGINX_TARGET}${RST}       ${GRY}— если старее (CVE): обновит только nginx${RST}
    ${BOLD}${CYN}10)${RST} Перезапуск контейнеров  ${GRY}— стек ноды или все на хосте${RST}
    ${BOLD}${GRN} t)${RST} Версия ноды     ${GRY}— откат remnanode на нужную версию или возврат на latest${RST}
  
