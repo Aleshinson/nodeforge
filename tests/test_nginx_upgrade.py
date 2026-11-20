@@ -1,4 +1,4 @@
-"""Item 9: nginx of the node stack up to NGINX_TARGET. Only nginx is pulled and recreated; the node image is never touched."""
+"""nginx of the node stack (container remnawave-nginx) up to NGINX_TARGET. Only nginx is pulled and recreated; the node image is never touched."""
 import unittest
 
 from test_install import BashCase, NL, put
@@ -53,7 +53,7 @@ class NginxUpgradeTests(BashCase):
         put(self.dir / "runver", running)
         # Absolute paths: the block does `cd "$NODE_DIR"` before calling docker.
         script = ('DIR="$(cd "$1" && pwd)"; LOG="$PWD/$2"; NGINX_TARGET=1.30.7; '
-                  + "".join(f"{k}=1; " for k in flags) + STUBS + "block_nginx_upgrade")
+                  + "".join(f"{k}=1; " for k in flags) + STUBS + "_nginx_docker_upgrade")
         return self.bash(script, self.dir, self.log)
 
     def calls(self):

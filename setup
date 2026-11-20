@@ -2271,10 +2271,10 @@ _nginx_running_version() {
   docker exec remnawave-nginx nginx -v 2>&1 | grep -oE '[0-9]+[.][0-9]+[.][0-9]+' | head -n1 || true
 }
 
-# ----- 9) nginx → NGINX_TARGET, если запущенная версия старее (с проверкой конфига и вопросом) -----
+# nginx ноды (контейнер remnawave-nginx) → NGINX_TARGET, если запущенная версия старее.
 # Тянется и пересоздаётся ТОЛЬКО nginx: общий «docker compose pull» заодно обновил бы
 # remnawave/node:latest, а свежая нода (Xray 26.9.8+) рвёт REALITY клиентам без ML-KEM.
-block_nginx_upgrade() {
+_nginx_docker_upgrade() {
   local f curtag cur target svc mounts now rc=0
   require_node || return 1
   f="${NODE_DIR}/docker-compose.yml"
@@ -2328,6 +2328,662 @@ block_nginx_upgrade() {
   log "Готово. remnawave-nginx: nginx ${now}."
 }
  
+# ============================================================================
+#  9)  nginx: CVE-2026-123007 «nginx2root»  (RCE через HTTP/2, затем root через SCTP)
+# ----------------------------------------------------------------------------
+#  Первая ступень: RCE в воркере nginx через HTTP/2, её закрывает только новый nginx
+#  (NGINX_TARGET). Вторая: из воркера в root через модуль ядра SCTP. Серверу SCTP не
+#  нужен, поэтому его загрузка запрещается. Пункт обновляет nginx ноды в контейнере и
+#  nginx из пакета на хосте (GHOST OS, CDN-origin): пакет Ubuntu/Debian меняется на
+#  stable-сборку nginx.org, так исправления приходят в день выхода.
+# ============================================================================
+NGINX_CVE="CVE-2026-123007"
+# Отпечаток, который nginx.org публикует на странице установки: короткий номер ключа подделать дёшево.
+NGINX_ORG_FP="573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62"
+NGINX_ORG_LIST="${NGINX_ORG_LIST:-/etc/apt/sources.list.d/nginx.list}"
+NGINX_ORG_PIN="${NGINX_ORG_PIN:-/etc/apt/preferences.d/99nginx}"
+NGINX_ORG_KEYRING="${NGINX_ORG_KEYRING:-/usr/share/keyrings/nginx-archive-keyring.gpg}"
+NGINX_ETC="${NGINX_ETC:-/etc/nginx}"
+NGINX_BAK_ROOT="${NGINX_BAK_ROOT:-/root/nodeforge-bak}"
+# Пакеты nginx дистрибутива и nginx.org: их apt меняет при переходе, остальные трогать нельзя.
+NGINX_PKG_RE='^(nginx|nginx-[a-z]+|libnginx-mod-.+)$'
+SCTP_CONF="${SCTP_CONF:-/etc/modprobe.d/disable-sctp.conf}"
+SCTP_MODPROBE_DIR="${SCTP_MODPROBE_DIR:-/etc/modprobe.d}"
+SCTP_SYS="${SCTP_SYS:-/sys/module}"
+
+# Запустить "$@" в подоболочке с set -e; код — в NF_RC. Писать «( … ) || rc=$?» нельзя:
+# под || bash молча выключает set -e внутри, и шаг не остановится на ошибке.
+_run_sub() {
+  local had_e=0
+  case "$-" in *e*) had_e=1; set +e ;; esac
+  ( set -eo pipefail; "$@" )
+  NF_RC=$?
+  if [ "$had_e" = 1 ]; then set -e; fi
+}
+
+# ----- nginx на хосте (пакет) -----
+
+_nginx_host_bin() { command -v nginx 2>/dev/null || true; }
+
+# Версия nginx на хосте («1.24.0»). Пусто, если nginx нет или это openresty/angie/freenginx.
+_nginx_host_version() {
+  local bin
+  bin="$(_nginx_host_bin)"
+  if [ -z "$bin" ]; then return 0; fi
+  "$bin" -v 2>&1 | sed -n 's#^nginx version: nginx/\([0-9][0-9.]*\).*#\1#p' | head -n1 || true
+}
+
+# Пакет, которому принадлежит бинарник nginx (nginx, nginx-core…); пусто, если собран не из пакета.
+_nginx_host_pkg() {
+  local bin
+  bin="$(_nginx_host_bin)"
+  if [ -z "$bin" ]; then return 0; fi
+  dpkg -S "$(readlink -f "$bin")" 2>/dev/null | awk -F': ' 'NR == 1 && !/^diversion/ { print $1 }' || true
+}
+
+# Ubuntu и Debian чинят дыру в старой версии, не меняя её номер; такая сборка называет CVE в changelog.
+_nginx_host_patched() {
+  zgrep -qs "$NGINX_CVE" "/usr/share/doc/${1}/changelog.Debian.gz" /usr/share/doc/nginx-common/changelog.Debian.gz
+}
+
+# «none» | «fixed <версия>» | «patched <версия>» | «vulnerable <версия>» | «custom <версия>»
+# (custom — собран руками или из чужого пакета: на nginx.org такой не переводим).
+_nginx_host_state() {
+  local v pkg
+  v="$(_nginx_host_version)"
+  if [ -z "$v" ]; then echo none; return 0; fi
+  if ! _version_older "$v" "$NGINX_TARGET"; then echo "fixed $v"; return 0; fi
+  pkg="$(_nginx_host_pkg)"
+  if [ -z "$pkg" ] || ! [[ "$pkg" =~ $NGINX_PKG_RE ]]; then echo "custom $v"
+  elif _nginx_host_patched "$pkg"; then echo "patched $v"
+  else echo "vulnerable $v"; fi
+}
+
+_nginx_os() { (. /etc/os-release 2>/dev/null && echo "${ID:-} ${VERSION_CODENAME:-}") || true; }
+
+# Установленные пакеты nginx как «имя=версия» — по ним откат.
+_nginx_pkgs_installed() {
+  dpkg-query -W -f='${db:Status-Abbrev} ${Package}=${Version}\n' 2>/dev/null \
+    | awk '$1 == "ii" { print $2 }' | while IFS= read -r p; do
+        if [[ "${p%%=*}" =~ $NGINX_PKG_RE ]]; then printf '%s\n' "$p"; fi
+      done || true
+}
+
+# Сами пакеты для отката в папку $1: из кэша apt, иначе из репозитория (пока источник
+# nginx.org не подключён, apt берёт их у дистрибутива). Старую сборку репозиторий мог
+# уже убрать — тогда откат поставит по имени то, что найдёт.
+_nginx_save_debs() {
+  local p v f
+  while IFS= read -r p; do
+    v="${p#*=}"
+    # В имени файла в кэше эпоха версии записана как «%3a».
+    f="$(compgen -G "/var/cache/apt/archives/${p%%=*}_${v//:/%3a}_*.deb" | head -n1 || true)"
+    if [ -n "$f" ]; then cp -a "$f" "$1/"; continue; fi
+    ( cd "$1" && apt-get download -q "$p" >/dev/null 2>&1 ) || true
+  done < "${1%/debs}/packages.txt"
+}
+
+# Ключ nginx.org в keyring. В файле с сайта несколько ключей; берём его, только если среди
+# них отпечаток со страницы установки nginx.org.
+_nginx_org_key() {
+  local tmp fprs out
+  if ! command -v gpg >/dev/null 2>&1 && ! out="$(LC_ALL=C _sysupd_apt install gnupg 2>&1)"; then
+    err "Не поставил gnupg: без него ключ nginx.org не проверить."
+    _cve_apt_errors <<<"$out" >&2
+    return 1
+  fi
+  tmp="$(mktemp)"
+  if ! curl -fsSL --connect-timeout 5 --max-time 30 https://nginx.org/keys/nginx_signing.key -o "$tmp"; then
+    rm -f "$tmp"; err "Не скачал ключ nginx.org."; return 1
+  fi
+  fprs="$(gpg --batch --show-keys --with-colons "$tmp" 2>/dev/null | awk -F: '$1 == "fpr" { print $10 }' || true)"
+  if ! grep -qx "$NGINX_ORG_FP" <<<"$fprs"; then
+    rm -f "$tmp"; err "В ключе с nginx.org нет отпечатка ${NGINX_ORG_FP}: не доверяю ему."; return 1
+  fi
+  mkdir -p "${NGINX_ORG_KEYRING%/*}"
+  gpg --batch --yes --dearmor -o "$NGINX_ORG_KEYRING" "$tmp"
+  chmod 644 "$NGINX_ORG_KEYRING"
+  rm -f "$tmp"
+}
+
+# Источник stable nginx.org и приоритет над пакетами дистрибутива (как в инструкции nginx.org).
+_nginx_org_repo() {
+  printf 'deb [signed-by=%s] http://nginx.org/packages/%s %s nginx\n' "$NGINX_ORG_KEYRING" "$1" "$2" > "$NGINX_ORG_LIST"
+  mkdir -p "${NGINX_ORG_PIN%/*}"
+  printf 'Package: *\nPin: origin nginx.org\nPin: release o=nginx\nPin-Priority: 900\n' > "$NGINX_ORG_PIN"
+}
+
+# Вернуть источники как были (бэкап $1): то, что стояло до пункта, восстановить, своё убрать.
+_nginx_org_undo() {
+  if [ -e "${1}/had-list" ]; then cat "${1}/${NGINX_ORG_LIST##*/}" > "$NGINX_ORG_LIST"; else rm -f "$NGINX_ORG_LIST"; fi
+  if [ -e "${1}/had-pin" ]; then cat "${1}/${NGINX_ORG_PIN##*/}" > "$NGINX_ORG_PIN"; else rm -f "$NGINX_ORG_PIN"; fi
+  if [ ! -e "${1}/had-key" ]; then rm -f "$NGINX_ORG_KEYRING"; fi
+}
+
+_nginx_pkg_version() { dpkg-query -W -f='${Version}' "$1" 2>/dev/null || true; }
+
+_nginx_pkg_candidate() {
+  LC_ALL=C apt-cache policy "$1" 2>/dev/null | awk '$1 == "Candidate:" { print $2; exit }' || true
+}
+
+# Пакеты, которые apt снимет при «apt-get install $@» (при переходе на nginx.org уходят
+# модули и обвязка nginx дистрибутива — это нормально, остальное — нет).
+_nginx_removals() {
+  LC_ALL=C apt-get -s install "$@" 2>/dev/null | awk '$1 == "Remv" { print $2 }' || true
+}
+
+# Сборка $2 пакета $1 из репозитория дистрибутива — с исправлением (её changelog называет CVE)?
+# Пакеты качаются во временную папку, ничего не ставится.
+_nginx_distro_fixed() {
+  local dir deb rc=1
+  dir="$(mktemp -d)"
+  ( cd "$dir" && apt-get download -q "${1}=${2}" >/dev/null 2>&1; apt-get download -q "nginx-common=${2}" >/dev/null 2>&1 ) || true
+  for deb in "$dir"/*.deb; do
+    if [ ! -e "$deb" ]; then continue; fi
+    dpkg-deb --fsys-tarfile "$deb" 2>/dev/null | tar -xO --wildcards '*/changelog.Debian.gz' > "${dir}/changelog.gz" 2>/dev/null || true
+    if zgrep -qs "$NGINX_CVE" "${dir}/changelog.gz"; then rc=0; fi
+  done
+  rm -rf "$dir"
+  return "$rc"
+}
+
+# Скачать пакет nginx=$1 в папку $2; на stdout путь к .deb.
+_nginx_org_fetch() {
+  ( cd "$2" && apt-get download -q "nginx=$1" >/dev/null 2>&1 ) || true
+  compgen -G "${2}/nginx_*.deb" | head -n1 || true
+}
+
+# Файлы /etc/nginx, которые привезёт пакет $1 (пути внутри /etc/nginx). Нетронутые руками dpkg
+# молча заменит своими (--force-confold спасает только правленые), а в nginx.conf с nginx.org
+# не подключён sites-enabled: сайты пропали бы.
+_nginx_deb_etc_files() {
+  dpkg-deb -c "$1" 2>/dev/null | awk '$6 ~ /^[.][/]etc[/]nginx[/]./ && $6 !~ /[/]$/ { sub(/^[.][/]etc[/]nginx[/]/, "", $6); print $6 }' || true
+}
+
+# Сохранить нынешние версии файлов из списка $2 в $1/keep.
+_nginx_keep_conf() {
+  local f
+  while IFS= read -r f; do
+    if [ -n "$f" ] && [ -f "${NGINX_ETC}/${f}" ] && [ ! -L "${NGINX_ETC}/${f}" ]; then
+      mkdir -p "${1}/keep/$(dirname "$f")"
+      cp -a "${NGINX_ETC}/${f}" "${1}/keep/${f}"
+    fi
+  done <<<"$2"
+}
+
+# Вернуть сохранённые файлы поверх того, что положил пакет.
+_nginx_restore_conf() {
+  local f
+  if [ ! -d "${1}/keep" ]; then return 0; fi
+  ( cd "${1}/keep" && find . -type f ) | while IFS= read -r f; do
+    f="${f#./}"
+    mkdir -p "$(dirname "${NGINX_ETC}/${f}")"
+    cat "${1}/keep/${f}" > "${NGINX_ETC}/${f}"
+  done
+}
+
+# Конфиг сервера — бинарником из пакета $1 до установки. Модули дистрибутива при переходе
+# уходят, поэтому их include выключен. Вывод nginx -t — на stdout.
+_nginx_pretest() {
+  local dir conf rc=0
+  dir="$(mktemp -d)"
+  conf="${NGINX_ETC}/.nodeforge-pretest.conf"
+  if ! dpkg-deb -x "$1" "$dir"; then rm -rf "$dir"; echo "пакет ${1} не распаковался"; return 1; fi
+  # Временные папки сборки nginx.org: без них nginx -t падает на mkdir().
+  mkdir -p /var/cache/nginx
+  sed -E 's@^([[:space:]]*include[[:space:]][^;]*modules-enabled[^;]*;)@# \1@' "${NGINX_ETC}/nginx.conf" > "$conf"
+  "${dir}/usr/sbin/nginx" -t -c "$conf" 2>&1 || rc=$?
+  rm -rf "$dir" "$conf"
+  return "$rc"
+}
+
+# Имена сайтов из конфига (до 6) — по ним сверка ответов до и после.
+_nginx_host_names() {
+  nginx -T 2>/dev/null | awk '{ sub(/#.*/, "") }
+    { for (i = 1; i <= NF; i++) if ($i == "server_name") for (j = i + 1; j <= NF; j++) {
+        n = $j; end = sub(/;.*/, "", n)
+        if (n ~ /[.]/ && n !~ /[*~]/) print n
+        if (end) break
+      } }' | sort -u | head -n 6 || true
+}
+
+# «имя=код имя=код …»: что отвечает сайт с этого сервера (443 на 127.0.0.1, SNI = имя).
+_nginx_host_probe() {
+  local n
+  for n in $1; do
+    printf '%s=%s ' "$n" "$(curl -sk -o /dev/null --max-time 8 -w '%{http_code}' --resolve "${n}:443:127.0.0.1" "https://${n}/" || true)"
+  done
+}
+
+# Сайты, которые отвечали до обновления, а после — нет или 5xx.
+_nginx_probe_worse() {
+  local p n b a
+  for p in $1; do
+    n="${p%=*}"; b="${p##*=}"
+    case "$b" in 000|5*) continue ;; esac
+    a="$(printf '%s' "$2" | awk -v RS=' ' -F= -v n="$n" '$1 == n { print $2; exit }')"
+    case "$a" in 000|5*|"") printf '%s: %s → %s\n' "$n" "$b" "${a:-нет ответа}" ;; esac
+  done
+}
+
+# ----- GHOST OS: заголовки через headers-more -----
+# GHOST OS прячет заголовки модулем headers-more, а у nginx.org его нет. В файле GHOST OS
+# (метка «GHOST OS managed nginx headers») те же заголовки прячет proxy_hide_header.
+
+# Загруженные файлы конфига с директивами headers-more.
+_nginx_more_files() {
+  local f
+  nginx -T 2>/dev/null | sed -n 's/^# configuration file \(.*\):$/\1/p' | sort -u | while IFS= read -r f; do
+    if grep -qsE '^[[:space:]]*more_[a-z_]+_headers[[:space:]]' "$f"; then printf '%s\n' "$f"; fi
+  done || true
+}
+
+# Файл GHOST OS, где headers-more только прячет заголовки по именам: такой переводится без потерь.
+_nginx_ghost_file() {
+  grep -q 'GHOST OS managed nginx headers' "$1" \
+    && ! grep -qE '^[[:space:]]*more_(set|set_input|clear_input)_headers' "$1" \
+    && ! grep -qE '^[[:space:]]*more_clear_headers.*([*]|[[:space:]]-[st][[:space:]])' "$1"
+}
+
+# more_clear_headers верхнего уровня → proxy_hide_header для имён, которых там ещё нет.
+# Во вложенных блоках строка просто уходит: блок наследует proxy_hide_header сверху,
+# а свой proxy_hide_header в нём отменил бы наследование.
+_nginx_ghost_rewrite() {
+  local tmp
+  tmp="$(mktemp)"
+  awk '
+    function names(s) { sub(/^[[:space:]]*more_clear_headers[[:space:]]+/, "", s); sub(/;.*/, "", s); gsub(/["\047]/, "", s); return s }
+    function depth(s) { return gsub(/[{]/, "{", s) - gsub(/[}]/, "}", s) }
+    { c = $0; sub(/#.*/, "", c) }
+    NR == FNR {
+      if (d == 0 && c ~ /^[[:space:]]*proxy_hide_header[[:space:]]/) {
+        h = c; sub(/^[[:space:]]*proxy_hide_header[[:space:]]+/, "", h); sub(/[[:space:]]*;.*/, "", h); have[tolower(h)] = 1
+      }
+      d += depth(c); next
+    }
+    c ~ /^[[:space:]]*more_clear_headers[[:space:]]/ {
+      if (d2 == 0) {
+        n = split(names(c), a, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) if (a[i] != "" && !(tolower(a[i]) in have)) { print "proxy_hide_header " a[i] ";"; have[tolower(a[i])] = 1 }
+      }
+      next
+    }
+    { print; d2 += depth(c) }
+  ' "$1" "$1" > "$tmp"
+  cat "$tmp" > "$1"
+  rm -f "$tmp"
+}
+
+# Перевести файлы GHOST OS с headers-more; оригиналы — в $1/ghost. Чужие файлы не трогаем.
+_nginx_ghost_headers() {
+  local bk="$1" f files bad=""
+  files="$(_nginx_more_files)"
+  if [ -z "$files" ]; then return 1; fi
+  while IFS= read -r f; do
+    if ! _nginx_ghost_file "$f"; then bad="${bad} ${f}"; fi
+  done <<<"$files"
+  if [ -n "$bad" ]; then
+    err "В конфиге директивы модуля headers-more, а у nginx.org его нет:${bad}"
+    info "Перепиши их на proxy_hide_header / add_header и запусти пункт снова."
+    return 1
+  fi
+  warn "GHOST OS прячет заголовки модулем headers-more, у nginx.org его нет."
+  info "Те же заголовки спрячет proxy_hide_header. Свой «Server: nginx» останется, как у обычного сайта."
+  if ! confirm "Переписать файлы GHOST OS ($(paste -sd' ' <<<"$files"))?"; then return 1; fi
+  mkdir -p "${bk}/ghost"
+  while IFS= read -r f; do
+    cp -a "$f" "${bk}/ghost/$(tr / _ <<<"$f")"
+    printf '%s\n' "$f" >> "${bk}/ghost.list"
+    _nginx_ghost_rewrite "$f"
+    log "Переписан ${f}"
+  done <<<"$files"
+}
+
+_nginx_ghost_restore() {
+  local f
+  if [ ! -s "${1}/ghost.list" ]; then return 0; fi
+  # shellcheck disable=SC2094  # пишем в файлы из списка, а не в сам список
+  while IFS= read -r f; do cat "${1}/ghost/$(tr / _ <<<"$f")" > "$f"; done < "${1}/ghost.list"
+  rm -f "${1}/ghost.list"
+}
+
+# Вернуть прежний nginx: источники, пакеты, модули, конфиги — из бэкапа $1.
+# Каждый шаг сам по себе: сбой одного не должен оставить откат на середине.
+_nginx_host_rollback() {
+  local bk="$1" n ver bad=""
+  warn "Возвращаю прежний nginx из ${bk}."
+  _nginx_org_undo "$bk" || true
+  if compgen -G "${bk}/debs/*.deb" >/dev/null; then
+    _sysupd_apt install --allow-downgrades "${bk}"/debs/*.deb >> "${bk}/apt-rollback.log" 2>&1 || true
+  else
+    # shellcheck disable=SC2046  # список «пакет=версия» — отдельными аргументами
+    _sysupd_apt install --allow-downgrades $(cat "${bk}/packages.txt") >> "${bk}/apt-rollback.log" 2>&1 || true
+  fi
+  mkdir -p "${NGINX_ETC}/modules-enabled" || true
+  mv "${bk}"/modules-enabled/* "${NGINX_ETC}/modules-enabled/" 2>/dev/null || true
+  if [ ! -e "${bk}/had-default-conf" ]; then rm -f "${NGINX_ETC}/conf.d/default.conf" || true; fi
+  tar xzf "${bk}/etc-nginx.tgz" -C "${NGINX_ETC%/*}" || err "Конфиги из ${bk}/etc-nginx.tgz не распаковались — верни их руками."
+  rm -f "${bk}/ghost.list" || true
+  systemctl daemon-reload || true
+  systemctl restart nginx || true
+  sleep 2
+  while IFS='=' read -r n ver; do
+    if [ "$(_nginx_pkg_version "$n")" != "$ver" ]; then bad="${bad} ${n}"; fi
+  done < "${bk}/packages.txt"
+  if [ -n "$bad" ]; then err "Прежние пакеты вернулись не все:${bad} (журнал: ${bk}/apt-rollback.log)."; fi
+  if systemctl is-active --quiet nginx; then warn "nginx $(_nginx_host_version) работает. Дыра НЕ закрыта."
+  else err "nginx после отката не запустился: journalctl -u nginx -n 30. Бэкап: ${bk}"; fi
+}
+
+# Подключить nginx.org и проверить его сборку на конфиге сервера, ничего не ставя.
+# Готово — кандидат в NGX_CAND, что снимет apt — в NGX_REMOVED. Отказ — источники как были.
+_nginx_org_prepare() {
+  local bk="$1" os="$2" code="$3" cand out deb removed foreign rc=0
+  if [ ! -e "${bk}/had-list" ]; then
+    if ! _nginx_org_key; then _nginx_org_undo "$bk"; return 1; fi
+    _nginx_org_repo "$os" "$code"
+  fi
+  if ! out="$(_cve_update_list "$NGINX_ORG_LIST")"; then
+    err "Репозиторий nginx.org не подключился:"
+    if [ -n "$out" ]; then printf '%s\n' "$out" >&2; fi
+    _nginx_org_undo "$bk"
+    return 1
+  fi
+  cand="$(_nginx_pkg_candidate nginx)"
+  if [[ "$cand" != *"~${code}" ]]; then
+    err "apt не видит nginx с nginx.org для ${os} ${code} (кандидат: ${cand:-нет})."
+    _nginx_org_undo "$bk"
+    return 1
+  fi
+  if _version_older "${cand%%-*}" "$NGINX_TARGET"; then
+    err "В stable nginx.org пока ${cand%%-*}, нужен ${NGINX_TARGET}. Ничего не менял."
+    _nginx_org_undo "$bk"
+    return 1
+  fi
+  removed="$(_nginx_removals "nginx=${cand}")"
+  foreign="$(grep -vE "$NGINX_PKG_RE" <<<"$removed" | sed '/^$/d' || true)"
+  if [ -n "$foreign" ]; then
+    err "Вместе с nginx apt снял бы и другие пакеты: $(paste -sd' ' <<<"$foreign"). Ничего не менял."
+    _nginx_org_undo "$bk"
+    return 1
+  fi
+  deb="$(_nginx_org_fetch "$cand" "$bk")"
+  if [ -z "$deb" ]; then
+    err "Не скачал пакет nginx ${cand}. Ничего не менял."
+    _nginx_org_undo "$bk"
+    return 1
+  fi
+  if ! out="$(_nginx_pretest "$deb")"; then
+    rc=1
+    if grep -qE 'unknown directive "more_[a-z_]+_headers"' <<<"$out" && _nginx_ghost_headers "$bk"; then
+      rc=0
+      out="$(_nginx_pretest "$deb")" || rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then
+      err "Конфиг сервера не проходит nginx -t на nginx ${cand%%-*}. Ничего не менял:"
+      printf '%s\n' "$out" | tail -n 4 | sed 's/^/    /' >&2
+      _nginx_ghost_restore "$bk"
+      _nginx_org_undo "$bk"
+      return 1
+    fi
+  fi
+  ok "Конфиг проходит nginx -t на nginx ${cand%%-*}."
+  NGX_CAND="$cand"
+  NGX_REMOVED="$removed"
+  NGX_ETC_FILES="$(_nginx_deb_etc_files "$deb")"
+}
+
+# nginx на хосте → сборка с исправлением. Сначала своя у дистрибутива (Ubuntu и Debian
+# закрывают дыру, не меняя номер версии): модули и конфиги остаются. Её нет — stable
+# nginx.org, конфиг до установки проверяет новый бинарник. После установки сверяются
+# ответы сайтов: хуже стало или nginx не встал — откат из бэкапа.
+_nginx_host_upgrade() {
+  local state v pkg os code dcand="" mode=org q held bk names before after worse removed foreign want ok_ver why="" rc=0
+  local -a pkgs
+  read -r state v <<<"$(_nginx_host_state)"
+  pkg="$(_nginx_host_pkg)"
+  case "$state" in
+    none)    info "nginx на хосте не установлен."; return 0 ;;
+    fixed)   ok "nginx на хосте ${v}: не старше ${NGINX_TARGET}."; return 0 ;;
+    patched) ok "nginx на хосте ${v}: дистрибутив закрыл ${NGINX_CVE} в своей сборке."; return 0 ;;
+    custom)
+      err "nginx ${v} на хосте ($( [ -n "$pkg" ] && echo "пакет ${pkg}" || echo "собран не из пакета")) уязвим: обнови его тем же путём, каким ставил."
+      return 1 ;;
+  esac
+  read -r os code <<<"$(_nginx_os)"
+  warn "nginx ${v} на хосте (пакет ${pkg} $(_nginx_pkg_version "$pkg")) уязвим: ${NGINX_CVE}, RCE через HTTP/2."
+
+  wait_for_apt
+  if [ ! -s "$NGINX_ORG_LIST" ]; then
+    log "Ищу сборку с исправлением у дистрибутива (apt update)…"
+    _cve_apt_update
+    dcand="$(_nginx_pkg_candidate "$pkg")"
+    if [ -n "$dcand" ] && [ "$dcand" != "$(_nginx_pkg_version "$pkg")" ] && _nginx_distro_fixed "$pkg" "$dcand"; then
+      mode=distro
+    fi
+  fi
+  if [ "$mode" = distro ]; then
+    info "У дистрибутива есть сборка ${dcand} с исправлением: ставлю её, модули и конфиги остаются как есть."
+    q="Обновить nginx до ${dcand}"
+  else
+    case "$os" in
+      ubuntu|debian) ;;
+      *) err "Исправленной сборки у дистрибутива нет, а nginx.org собирает только для Ubuntu и Debian (здесь «${os:-?}»)."; return 1 ;;
+    esac
+    if [ -s "$NGINX_ORG_LIST" ]; then
+      info "nginx уже ставится с nginx.org: поставлю свежую stable."
+      q="Обновить nginx с nginx.org"
+    else
+      info "У дистрибутива сборки с исправлением пока нет. Поставлю stable-сборку nginx.org:"
+      info "конфиги остаются, модули дистрибутива уходят в бэкап, сначала конфиг проверит новый nginx."
+      q="Перевести nginx на nginx.org"
+    fi
+  fi
+  info "Сайты ответят хуже прежнего или nginx не встанет — верну всё как было."
+  if ! confirm "${q} (рестарт nginx, обрыв ~2 с)?"; then warn "Отменено — nginx не тронут."; return 0; fi
+
+  held="$(apt-mark showhold 2>/dev/null | grep -E "$NGINX_PKG_RE" || true)"
+  if [ -n "$held" ]; then
+    warn "nginx закреплён от обновлений (apt-mark hold): $(paste -sd' ' <<<"$held")."
+    if ! confirm "Снять закрепление?"; then warn "Отменено — nginx не тронут."; return 0; fi
+    # shellcheck disable=SC2086  # имена пакетов — отдельными аргументами
+    apt-mark unhold $held >/dev/null
+  fi
+
+  bk="${NGINX_BAK_ROOT}/nginx-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "${bk}/modules-enabled" "${bk}/debs"
+  tar czf "${bk}/etc-nginx.tgz" -C "${NGINX_ETC%/*}" "${NGINX_ETC##*/}"
+  _nginx_pkgs_installed > "${bk}/packages.txt"
+  _nginx_save_debs "${bk}/debs"
+  if [ -e "${NGINX_ETC}/conf.d/default.conf" ]; then : > "${bk}/had-default-conf"; fi
+  if [ -s "$NGINX_ORG_LIST" ]; then : > "${bk}/had-list"; cat "$NGINX_ORG_LIST" > "${bk}/${NGINX_ORG_LIST##*/}"; fi
+  if [ -s "$NGINX_ORG_PIN" ]; then : > "${bk}/had-pin"; cat "$NGINX_ORG_PIN" > "${bk}/${NGINX_ORG_PIN##*/}"; fi
+  if [ -s "$NGINX_ORG_KEYRING" ]; then : > "${bk}/had-key"; fi
+  log "Бэкап: ${bk} (конфиги, список пакетов и сами пакеты для отката)."
+  if [ "$(compgen -G "${bk}/debs/*.deb" | wc -l)" -lt "$(wc -l < "${bk}/packages.txt")" ]; then
+    warn "Не все прежние пакеты нашлись для отката: при откате apt возьмёт, что есть в репозитории."
+  fi
+
+  if [ "$mode" = distro ]; then
+    mapfile -t pkgs < <(sed 's/=.*//' "${bk}/packages.txt")
+    removed="$(_nginx_removals --only-upgrade "${pkgs[@]}")"
+    foreign="$(grep -vE "$NGINX_PKG_RE" <<<"$removed" | sed '/^$/d' || true)"
+    if [ -n "$foreign" ]; then
+      err "Вместе с nginx apt снял бы и другие пакеты: $(paste -sd' ' <<<"$foreign"). Ничего не менял."
+      return 1
+    fi
+    want="$dcand"
+  else
+    _nginx_org_prepare "$bk" "$os" "$code" || return 1
+    want="$NGX_CAND"
+    removed="$NGX_REMOVED"
+  fi
+
+  names="$(_nginx_host_names)"
+  before="$(_nginx_host_probe "$names")"
+  if [ "$mode" = distro ]; then
+    log "Ставлю ${pkg} ${want} и модули той же сборки."
+    _sysupd_apt install --only-upgrade "${pkgs[@]}" > "${bk}/apt-install.log" 2>&1 || rc=$?
+  else
+    _nginx_keep_conf "$bk" "$NGX_ETC_FILES"
+    mv "${NGINX_ETC}"/modules-enabled/* "${bk}/modules-enabled/" 2>/dev/null || true
+    log "Ставлю nginx ${want}$( [ -n "$removed" ] && printf ', снимаю: %s' "$(paste -sd' ' <<<"$removed")")."
+    _sysupd_apt install "nginx=${want}" > "${bk}/apt-install.log" 2>&1 || rc=$?
+    # Свои nginx.conf, mime.types… — обратно поверх файлов пакета; папку модулей dpkg мог убрать.
+    _nginx_restore_conf "$bk"
+    mkdir -p "${NGINX_ETC}/modules-enabled"
+    # Пакет nginx.org кладёт свой сайт на 80-м порту: его тут не было — убираем.
+    if [ ! -e "${bk}/had-default-conf" ] && [ -e "${NGINX_ETC}/conf.d/default.conf" ]; then
+      mv "${NGINX_ETC}/conf.d/default.conf" "${bk}/default.conf.nginx-org"
+    fi
+  fi
+  if [ "$rc" -ne 0 ]; then why="apt не поставил (код ${rc})"
+  elif ! nginx -t > "${bk}/nginx-t.log" 2>&1; then why="конфиг не проходит nginx -t"
+  else
+    # Пакет nginx.org приносит свой nginx.service: без daemon-reload systemd взял бы старое описание.
+    systemctl daemon-reload || true
+    systemctl enable nginx >/dev/null 2>&1 || true
+    systemctl restart nginx || true
+    sleep 2
+  fi
+  if [ -z "$why" ] && ! systemctl is-active --quiet nginx; then why="nginx не запустился"; fi
+  after="$(_nginx_host_probe "$names")"
+  worse="$(_nginx_probe_worse "$before" "$after")"
+  if [ "$mode" = distro ]; then ok_ver="$(_nginx_pkg_version "$pkg")"; else ok_ver="$(_nginx_pkg_version nginx)"; fi
+  if [ -z "$why" ] && [ -n "$worse" ]; then why="сайты отвечают хуже прежнего"; fi
+  if [ -z "$why" ] && [ "$ok_ver" != "$want" ]; then why="стоит ${ok_ver:-ничего} вместо ${want}"; fi
+  if [ -n "$why" ]; then
+    err "nginx ${want} не встал: ${why}."
+    if [ -n "$worse" ]; then printf '    %s\n' "$worse" >&2; fi
+    tail -n 3 "${bk}/apt-install.log" "${bk}/nginx-t.log" 2>/dev/null | sed 's/^/    /' >&2 || true
+    _nginx_host_rollback "$bk"
+    return 1
+  fi
+  if [ -n "$names" ]; then info "Сайты отвечают как раньше: ${after}"; fi
+  if [ "$mode" = distro ]; then ok "nginx на хосте: ${pkg} ${want}, сборка дистрибутива с исправлением."
+  else ok "nginx на хосте: $(_nginx_host_version) с nginx.org. Дальше обновляется вместе с системой (пункт e)."; fi
+  info "Бэкап для отката: ${bk}"
+}
+
+# ----- SCTP: вторая ступень nginx2root -----
+
+_sctp_builtin() { grep -qsE '/sctp/sctp[.]ko' "/lib/modules/$(uname -r)/modules.builtin"; }
+_sctp_loaded()  { [ -d "${SCTP_SYS}/sctp" ]; }
+_sctp_blocked() { grep -rqsE '^[[:space:]]*install[[:space:]]+sctp[[:space:]]+/bin/(false|true)' "$SCTP_MODPROBE_DIR"; }
+
+# Кто пользуется SCTP: открытые сокеты и sctp-порты контейнеров. Пусто — никто.
+_sctp_users() {
+  local n=0 f
+  for f in /proc/net/sctp/eps /proc/net/sctp/assocs; do
+    if [ -r "$f" ]; then n=$(( n + $(wc -l < "$f") - 1 )); fi
+  done
+  if [ "$n" -gt 0 ]; then echo "сокетов SCTP: ${n}"; fi
+  docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | awk 'tolower($0) ~ /\/sctp/ { print "контейнер " $1 }' || true
+}
+
+# off — запрещён и не в памяти; pending — запрещён, модуль ещё в памяти (уйдёт с перезагрузкой);
+# open — не запрещён; builtin — вшит в ядро, запретом модуля не закрыть.
+_sctp_state() {
+  if _sctp_builtin; then echo builtin
+  elif ! _sctp_blocked; then echo open
+  elif _sctp_loaded; then echo pending
+  else echo off; fi
+}
+
+_sctp_off() {
+  local users
+  case "$(_sctp_state)" in
+    builtin) warn "SCTP вшит в ядро $(uname -r): запретом модуля не закрыть, защищает только новый nginx."; return 0 ;;
+    off)     ok "SCTP запрещён: вторая ступень ${NGINX_CVE} (из nginx в root) закрыта."; return 0 ;;
+    pending) warn "SCTP запрещён, но модуль ещё в памяти: уйдёт после перезагрузки."; return 0 ;;
+  esac
+  users="$(_sctp_users)"
+  if [ -n "$users" ]; then
+    warn "SCTP здесь используют ($(paste -sd',' <<<"$users")): запрет их сломает, не трогаю."
+    return 1
+  fi
+  mkdir -p "${SCTP_CONF%/*}"
+  cat > "$SCTP_CONF" <<EOF
+# nodeforge: ${NGINX_CVE} (nginx2root). Вторая ступень идёт через модуль SCTP: из nginx в root.
+# Серверу SCTP не нужен. install запрещает и загрузку по запросу программы (socket, ss).
+install sctp /bin/false
+install sctp_diag /bin/false
+blacklist sctp
+blacklist sctp_diag
+EOF
+  chmod 644 "$SCTP_CONF"
+  log "Записан ${SCTP_CONF}: ядро больше не загрузит SCTP."
+  if _sctp_loaded; then
+    rmmod sctp_diag 2>/dev/null || true
+    rmmod sctp 2>/dev/null || true
+  fi
+  if _sctp_loaded; then
+    warn "Модуль SCTP уже в памяти и занят ядром: уйдёт после перезагрузки. Новые загрузки запрещены."
+    return 0
+  fi
+  ok "SCTP запрещён: вторая ступень ${NGINX_CVE} закрыта."
+}
+
+# ----- 9) пункт меню -----
+# nginx на хосте и nginx ноды обновляются независимо: сбой одного не мешает другому.
+block_nginx_upgrade() {
+  local found=0 rc=0
+  if [ "$(_nginx_host_state)" != none ]; then
+    found=1
+    _run_sub _nginx_host_upgrade
+    if [ "$NF_RC" -ne 0 ]; then rc="$NF_RC"; fi
+  fi
+  if require_node >/dev/null 2>&1; then
+    found=1
+    _run_sub _nginx_docker_upgrade
+    if [ "$NF_RC" -ne 0 ]; then rc="$NF_RC"; fi
+  fi
+  if [ "$found" = 0 ]; then info "nginx нет ни на хосте, ни в стеке ноды: обновлять нечего."; fi
+  _run_sub _sctp_off
+  if [ "$NF_RC" -ne 0 ]; then rc="$NF_RC"; fi
+  return "$rc"
+}
+
+_audit_nginx_cve() {
+  local state v img users
+  step "nginx: ${NGINX_CVE} (RCE через HTTP/2, затем root через SCTP)"
+  read -r state v <<<"$(_nginx_host_state)"
+  case "$state" in
+    none) ;;
+    fixed)   _a_ok "nginx на хосте ${v}" ;;
+    patched) _a_ok "nginx на хосте ${v}: дистрибутив закрыл дыру в своей сборке" ;;
+    custom)  _a_fail "nginx на хосте ${v} уязвим и поставлен не из пакета дистрибутива: обнови тем же путём, каким ставил" ;;
+    *)
+      _a_fail "nginx на хосте ${v} уязвим: RCE через HTTP/2"
+      _a_fix "nginx на хосте → сборка с исправлением: дистрибутива, иначе nginx.org (рестарт nginx ~2 с, откат сам)" 1 _nginx_host_upgrade ;;
+  esac
+  img="$(_nginx_running_version)"
+  if [ -n "$img" ]; then
+    if _version_older "$img" "$NGINX_TARGET"; then
+      _a_fail "nginx ноды (remnawave-nginx) ${img} уязвим: RCE через HTTP/2"
+      _a_fix "Обновить nginx ноды ${img} → ${NGINX_TARGET} (пересоздаётся только nginx)" 1 _nginx_docker_upgrade
+    else
+      _a_ok "nginx ноды (remnawave-nginx) ${img}"
+    fi
+  fi
+  case "$(_sctp_state)" in
+    off) _a_ok "SCTP запрещён" ;;
+    builtin) info "SCTP вшит в ядро: запретом модуля не закрыть" ;;
+    pending)
+      _a_warn "SCTP запрещён, но модуль ещё в памяти: уйдёт после перезагрузки"
+      if [ -n "${AUD_REBOOT_LATER:-}" ]; then _a_hint "перезагрузка — в конце установки"
+      else _a_fix "Перезагрузить сервер (выгрузить SCTP)" 2 _fix_reboot; fi ;;
+    open)
+      users="$(_sctp_users)"
+      if [ -n "$users" ]; then
+        info "SCTP не запрещён: им пользуются ($(paste -sd',' <<<"$users"))"
+      else
+        _a_warn "SCTP не запрещён: через него из nginx можно добраться до root"
+        _a_fix "Запретить модуль SCTP (серверу не нужен)" 0 _sctp_off
+      fi ;;
+  esac
+}
+
 # ----- t) Версия ноды: откат remnanode на нужную версию -----
 # Теги-версии образа $1 с Docker Hub, от новых к старым: «тег дата digest». Hub не ответил — пусто.
 _node_hub_tags() {
@@ -6213,7 +6869,7 @@ _audit_xray_log() {
 }
 
 _audit_node() {
-  local ctr c st s rc started age f sock cert img sni want
+  local ctr c st s rc started age f sock cert sni want
   step "Нода"
   if ! require_node >/dev/null 2>&1; then info "Нода (remnawave/node) не установлена — пропускаю."; return 0; fi
   info "Стек ноды: ${NODE_DIR}, сервис ${NODE_SERVICE}, контейнер ${NODE_CONTAINER}"
@@ -6273,11 +6929,6 @@ if [ -f "$f" ]; then
     _a_fix "Пересоздать контейнер ноды по compose (SNI_VERIFICATION=${want}), обрыв ~10 с" 1 _fix_node_recreate
   else
     info "SNI_VERIFICATION: ${sni:-не задана (по умолчанию false)}"
-  fi
-  img="$(_nginx_running_version)"
-  if [ -n "$img" ] && _version_older "$img" "$NGINX_TARGET"; then
-    _a_warn "nginx ${img} старше ${NGINX_TARGET}: уязвим (CVE-2026-123007, RCE через HTTP/2)"
-    _a_fix "Обновить nginx ${img} → ${NGINX_TARGET} (пересоздаётся только nginx)" 1 block_nginx_upgrade
   fi
 }
 
@@ -7023,6 +7674,7 @@ _audit_run() {
   info "кроме замера UDP из РФ: на минуту открывает UDP 443 и ${NF_UDP_PROBE_PORT}. Починка — в конце, по выбору."
   _audit_system
   _audit_kernel_cve
+  _audit_nginx_cve
   _audit_network
   _audit_routes
   _audit_geo
@@ -8088,7 +8740,7 @@ ${BOLD}${CYN}══════════════════════�
    ${BOLD}${GRN} r)${RST} gRPC            ${GRY}— location в nginx (сокет xrgrpc)${RST}
    ${BOLD}${GRN} h)${RST} Свой API-сайт   ${GRY}— 7 вариантов на выбор, полная замена сайта с бэкапом${RST}
    ${BOLD}${GRN} j)${RST} HTTP + HSTS     ${GRY}— 301 на 80, TLS 1.2/1.3, HSTS, открыть 80/tcp${RST}
-   ${BOLD}${CYN} 9)${RST} nginx → ${WHT}${NGINX_TARGET}${RST}       ${GRY}— если старее (CVE): обновит только nginx${RST}
+   ${BOLD}${CYN} 9)${RST} nginx → ${WHT}${NGINX_TARGET}${RST}       ${GRY}— CVE-2026-123007: nginx ноды и nginx на хосте + запрет SCTP${RST}
    ${BOLD}${CYN}10)${RST} Перезапуск контейнеров  ${GRY}— стек ноды или все на хосте${RST}
    ${BOLD}${GRN} t)${RST} Версия ноды     ${GRY}— откат remnanode на нужную версию или возврат на latest${RST}
  

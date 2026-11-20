@@ -46,6 +46,10 @@
           диск {{ s.disk }}, свободно памяти {{ s.mem_free_mb }} МБ, работает {{ s.uptime }}
           {%- if s.reboot is defined %}, ПРОСИТ ПЕРЕЗАГРУЗКУ{% endif %}
           {%- if s.remnanode is defined %}, remnanode {{ [s.remnanode, s.remnanode_version | default('')] | select | join(' ') }}{% endif %}
+          {%- set ngx = {'fixed': 'ок', 'patched': 'ок (заплатка дистрибутива)', 'vulnerable': 'УЯЗВИМ', 'custom': 'УЯЗВИМ, не из пакета'} %}
+          {%- if s.nginx_host is defined %}, nginx на хосте {{ s.nginx_host.split(' ')[1] }} {{ ngx[s.nginx_host.split(' ')[0]] }}{% endif %}
+          {%- if s.nginx_node is defined %}, nginx ноды {{ s.nginx_node.split(' ')[1] }} {{ ngx[s.nginx_node.split(' ')[0]] }}{% endif %}
+          {%- if s.sctp is defined %}, SCTP {{ {'off': 'закрыт', 'pending': 'закрыт, ждёт перезагрузки', 'open': 'ОТКРЫТ', 'builtin': 'вшит в ядро'}[s.sctp] }}{% endif %}
 
     - name: Итог по всем серверам
       run_once: true

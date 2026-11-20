@@ -17,6 +17,15 @@ kv disk "$(df -P / | awk 'NR == 2 { print $5 }')"
 kv mem_free_mb "$(free -m | awk 'NR == 2 { print $7 }')"
 if [ -f /var/run/reboot-required ]; then kv reboot needed; fi
 
+# nginx2root (CVE-2026-123007): nginx на хосте, nginx ноды, запрет SCTP.
+read -r ngx ngx_v <<<"$(_nginx_host_state)"
+if [ "$ngx" != none ]; then kv nginx_host "$ngx $ngx_v"; fi
+ngx_v="$(_nginx_running_version)"
+if [ -n "$ngx_v" ]; then
+  if _version_older "$ngx_v" "$NGINX_TARGET"; then kv nginx_node "vulnerable $ngx_v"; else kv nginx_node "fixed $ngx_v"; fi
+fi
+kv sctp "$(_sctp_state)"
+
 if command -v docker >/dev/null 2>&1 && require_node >/dev/null 2>&1; then
   ref="$(_compose_service_key "${NODE_DIR}/docker-compose.yml" "$NODE_SERVICE" image)"
   ref="${ref%%@*}"
