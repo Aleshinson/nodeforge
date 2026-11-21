@@ -901,7 +901,24 @@ services:
 EOF
 }
 
-# nginx.conf маскировки: домен $1, сертификат $2.
+# location XHTTP: путь $1 → сокет XHTTP-инбаунда. stream-one/stream-up nginx отдаёт Xray
+# через gRPC-прокси (h2c), часовые таймауты — чтобы тихие долгие соединения внутри XHTTP
+# не рвались на 5-й минуте.
+_xhttp_location_text() {
+  cat <<EOF
+    location /${1}/ {
+        grpc_pass grpc://unix:/dev/shm/xrxh.socket;
+        grpc_set_header Host \$host;
+        grpc_read_timeout 1h;
+        grpc_send_timeout 1h;
+        client_max_body_size 0;
+        client_body_timeout 1h;
+    }
+EOF
+}
+
+# nginx.conf маскировки: домен $1, сертификат $2. В сервере домена сразу стоит
+# location XHTTP — нода готова, как только вход XHTTP включат в панели.
 _node_nginx_text() {
   local domain="$1" cert="$2"
   cat <<'EOF'
@@ -934,6 +951,8 @@ server {
     root /var/www/html;
     index index.html;
     add_header X-Robots-Tag "noindex, nofollow, noarchive, nosnippet, noimageindex" always;
+
+$(_xhttp_location_text xhttppath)
 }
 
 server {
@@ -2223,20 +2242,8 @@ block_xhttp() {
     warn "Путь может содержать только латиницу, цифры, дефис и подчёркивание (без слешей, пробелов и спецсимволов)."
   done
  
-  # Свежий блок с правильными отступами (пустая строка + location на 4 пробелах,
-  # тело на 12, закрывающая скобка на 8 — как в рабочем конфиге).
-  block=$(cat <<EOB
- 
-    location /${path}/ {
-            client_max_body_size 0;
-            grpc_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-            client_body_timeout 5m;
-            grpc_read_timeout 315;
-            grpc_send_timeout 5m;
-            grpc_pass unix:/dev/shm/xrxh.socket;
-        }
-EOB
-)
+  # Пустая строка перед блоком — как в шаблоне установки.
+  block="$(printf '\n'; _xhttp_location_text "$path")"
   nginx_upsert_location "$path" "$block"
 }
  
@@ -5131,34 +5138,6 @@ _fix_node_recreate() {
   ok "Контейнер ноды соответствует compose. Проверь в панели, что нода online."
 }
 
-# Убрать location, который ведёт в несуществующий сокет $1 (nginx -t + откат).
-_fix_dead_location() {
-  local sock="$1" f path ngx tmp
-  require_node
-  f="$(_node_nginx_conf)"
-path="$(awk -v sock="unix:${sock};" '
-    match($0, /location[[:space:]]+\/[^\/[:space:]]+\//) {
-      p = substr($0, RSTART, RLENGTH); sub(/^location[[:space:]]+\//, "", p); sub(/\/$/, "", p)
-    }
-    index($0, sock) && p != "" { print p; exit }' "$f")"
-  if [ -z "$path" ]; then err "Не нашёл location с ${sock} в ${f}."; return 1; fi
-  ngx="$(_nginx_container)"
-  if [ -z "$ngx" ]; then err "Не нашёл nginx-контейнер."; return 1; fi
-  cp -a "$f" "${f}.bak"
-  tmp="$(mktemp)"
-  _nginx_strip_location "$path" "${f}.bak" > "$tmp"
-  cat "$tmp" > "$f"   # на месте: файл примонтирован в контейнер по inode
-  rm -f "$tmp"
-  if docker exec "$ngx" nginx -t; then
-    docker restart "$ngx" >/dev/null
-    ok "location /${path}/ убран (бэкап: ${f}.bak), nginx перезапущен."
-  else
-    err "nginx -t не прошёл — возвращаю ${f}."
-    cat "${f}.bak" > "$f"
-    return 1
-  fi
-}
-
 # Свой sysctl-файл: сортируется после node-accelerator и /etc/sysctl.conf, переживает ребут.
 NF_SYSCTL=/etc/sysctl.d/99-zz-nodeforge.conf
 
@@ -5982,12 +5961,12 @@ _audit_fix_list() {
   done
 }
 
-# Всё несделанное, кроме исправлений функцией $1 (если задана), — в массив sel.
+# Всё несделанное — в массив sel.
 # Если среди выбранного есть обрыв или перезагрузка — спросить подтверждение.
 _audit_pick_pending() {
-  local skip="${1:-}" i brief=0 reboot=0
+  local i brief=0 reboot=0
   for i in "${!AUD_FIX_FN[@]}"; do
-    if [ -n "${AUD_FIX_STATE[$i]}" ] || [ "${AUD_FIX_FN[$i]}" = "$skip" ]; then continue; fi
+    if [ -n "${AUD_FIX_STATE[$i]}" ]; then continue; fi
     sel+=("$i")
     if [ "${AUD_FIX_COST[$i]}" = 1 ]; then brief=$(( brief + 1 )); fi
     if [ "${AUD_FIX_COST[$i]}" = 2 ]; then reboot=1; fi
@@ -6007,15 +5986,6 @@ _audit_pick_safe() {
   done
 }
 
-# Есть ли в списке несделанное исправление функцией $1.
-_audit_has_pending() {
-  local i
-  for i in "${!AUD_FIX_FN[@]}"; do
-    if [ "${AUD_FIX_FN[$i]}" = "$1" ] && [ -z "${AUD_FIX_STATE[$i]}" ]; then return 0; fi
-  done
-  return 1
-}
-
 # Меню починки: после каждого исправления — обратно к списку, а не в главное меню.
 _audit_fix_menu() {
   local n c choice
@@ -6027,11 +5997,6 @@ _audit_fix_menu() {
     echo
     if [ "$n" -gt 0 ]; then
       echo "   ${BOLD}${GRN} a)${RST} Починить всё, что ещё не сделано"
-      # location в nginx без инбаунда часто — заготовка: инбаунд включат в панели,
-      # и он подхватится без рестарта nginx. Поэтому «всё, кроме них» — отдельно.
-      if _audit_has_pending _fix_dead_location; then
-        echo "   ${BOLD}${GRN} n)${RST} Починить всё, кроме location в nginx (заготовки под gRPC/XHTTP)"
-      fi
       echo "   ${BOLD}${GRN} s)${RST} Только то, что без простоя"
     fi
     echo "   ${BOLD}${CYN} r)${RST} Провести аудит ещё раз"
@@ -6042,7 +6007,6 @@ _audit_fix_menu() {
       ""|0) return 0 ;;
       r|R|к|К) _audit_run; continue ;;
       a|A|ф|Ф) _audit_pick_pending || continue ;;
-      n|N|т|Т) _audit_pick_pending _fix_dead_location || continue ;;
       s|S|ы|Ы) _audit_pick_safe ;;
       *)
         for c in $choice; do
@@ -6910,10 +6874,9 @@ if [ -f "$f" ]; then
     while read -r sock; do
       if [ -S "$sock" ]; then _a_ok "nginx → ${sock}: инбаунд слушает"
       else
-        # Не предупреждение: location часто оставляют заготовкой — инбаунд включат
-        # в панели, и он подхватится без рестарта nginx.
-        info "nginx → ${sock}: инбаунда пока нет — заготовка под будущий инбаунд или лишний location"
-        _a_fix "Убрать из nginx.conf location, ведущий в ${sock} (рестарт nginx ~2 с)" 1 _fix_dead_location "$sock"
+        # Заготовка под XHTTP/gRPC: сокет появится, когда вход включат в панели (нода
+        # перестроит Xray, nginx перезапускать не нужно). location не трогаем.
+        info "nginx → ${sock}: инбаунда пока нет — заготовка, location оставлен"
       fi
     done < <(grep -oE 'unix:/dev/shm/[^;[:space:]]+\.socket' "$f" | sed 's/^unix://' | sort -u)
   fi

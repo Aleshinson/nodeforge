@@ -474,6 +474,30 @@ class OwnNodeTests(BashCase):
             {"Type": "bind", "Source": str(site), "Destination": "/var/www/html"}]}]))
         return node, inspect
 
+    def test_nginx_template_has_the_xhttp_location(self):
+        node, _ = self.stack()
+        text = (node / "nginx.conf").read_text()
+        block = text[text.index("    location /xhttppath/ {"):]
+        block = block[:block.index("    }") + 5]
+        for line in ("grpc_pass grpc://unix:/dev/shm/xrxh.socket;", "grpc_set_header Host $host;",
+                     "grpc_read_timeout 1h;", "grpc_send_timeout 1h;", "client_max_body_size 0;", "client_body_timeout 1h;"):
+            self.assertIn(line, block)
+        # location — в сервере домена, а не в заглушке default_server
+        self.assertLess(text.index("location /xhttppath/"), text.index("default_server"))
+        self.assertGreater(text.index("location /xhttppath/"), text.index("server_name " + DOMAIN))
+
+    def test_item_8_inserts_the_same_location_as_the_template(self):
+        out = self.base / "block.txt"
+        result = self.bash('OUT="$1"; ask() { printf -v "$1" "%s" "$3"; }; '
+                           'nginx_upsert_location() { printf "%s" "$2" > "$OUT"; }; block_xhttp; '
+                           'printf "%s" "$(_xhttp_location_text xhttppath)" > "$OUT.tpl"', out)
+        self.assert_ok(result)
+        self.assertEqual(out.read_text(), NL + Path(str(out) + ".tpl").read_text())
+
+    def test_audit_never_removes_a_stub_location(self):
+        result = self.bash('declare -F _fix_dead_location >/dev/null && echo FOUND || echo GONE')
+        self.assertIn("GONE", result.stdout)
+
     def test_compose_is_found_by_the_node_helpers(self):
         node, _ = self.stack()
         compose = node / "docker-compose.yml"
