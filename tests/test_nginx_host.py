@@ -1,8 +1,13 @@
 """Item 9 beyond the container: nginx installed as a package on the host goes to nginx.org, SCTP is disabled,
 the menu item runs every part, the audit offers the fixes. Real Bash, stubbed system."""
+import hashlib
 import unittest
 
 from test_install import BashCase, NL, put, values
+
+
+def md5(text):
+    return hashlib.md5(text.encode()).hexdigest()
 
 
 ENV = '''
@@ -17,11 +22,21 @@ SCTP_MODPROBE_DIR="$D/modprobe.d"; SCTP_CONF="$D/modprobe.d/disable-sctp.conf"; 
 # The running nginx version lives in $D/ver and follows what apt "installs".
 STUBS = r'''
 _nginx_host_bin() { if [ -s "$D/ver" ]; then echo nginx; fi; }
+_conf_list() { find -L "$NGINX_ETC" -type f -name '*.conf' | sort; }
 nginx() {
   case "$1" in
     -v) echo "nginx version: ${FLAVOR:-nginx}/$(cat "$D/ver")${VSUFFIX:-}" >&2 ;;
-    -t) [ -z "${NGINX_T_FAIL:-}" ] ;;
-    -T) find "$NGINX_ETC" -type f -name '*.conf' | sort | while read -r f; do echo "# configuration file $f:"; cat "$f"; done ;;
+    -t)
+      if [ -n "${NGINX_T_FAIL:-}" ]; then return 1; fi
+      # Like nginx 1.25.1 and newer: a warning for every "listen ... http2".
+      _conf_list | while read -r f; do
+        grep -nE '^[[:space:]]*listen[[:space:]][^;]*[[:space:]]http2[[:space:];]' "$f" | cut -d: -f1 | while read -r n; do
+          for p in '2026/11/21 08:34:07 [warn] 130#130:' 'nginx: [warn]'; do
+            echo "$p"' the "listen ... http2" directive is deprecated, use the "http2" directive instead in '"$f:$n" >&2
+          done
+        done
+      done || true ;;
+    -T) _conf_list | while read -r f; do echo "# configuration file $f:"; cat "$f"; done ;;
   esac
 }
 _nginx_host_pkg() { echo "${PKG-nginx-core}"; }
@@ -35,6 +50,9 @@ apt-mark() {
   if [ "$1" = showhold ]; then printf '%s\n' ${HELD:-}; fi
 }
 dpkg-query() {
+  case "$*" in *Conffiles*)
+    if [ -n "${CONFFILE_MD5:-}" ]; then echo " $NGINX_ETC/conf.d/default.conf $CONFFILE_MD5"; fi; return 0 ;;
+  esac
   printf 'ii  nginx=1.24.0-2ubuntu7\nii  nginx-core=1.24.0-2ubuntu7\nii  libnginx-mod-stream=1.24.0-2ubuntu7\nii  curl=8.5.0-2\nrc  nginx-extras=1.18.0\n'
 }
 apt-get() {
@@ -89,7 +107,11 @@ _sysupd_apt() {
   esac
 }
 systemctl() { echo "systemctl $*" >> "$LOG"; if [ "$1" = is-active ]; then [ -z "${DEAD:-}" ]; fi; }
-curl() { if [ -n "${WORSE:-}" ] && { [ -e "$D/distro" ] || [ "$(cat "$D/ver")" != 1.24.0 ]; }; then printf 502; else printf 200; fi; }
+curl() {
+  case "$*" in *http_version*)
+    if [ -n "${H2_LOST:-}" ] && grep -Rqs 'http2 on' "$NGINX_ETC"; then printf 1.1; else printf 2; fi; return 0 ;;
+  esac
+  if [ -n "${WORSE:-}" ] && { [ -e "$D/distro" ] || [ "$(cat "$D/ver")" != 1.24.0 ]; }; then printf 502; else printf 200; fi; }
 '''
 
 NGINX_CONF = NL.join([
@@ -131,6 +153,76 @@ GHOST_AFTER = NL.join([
     "location = /_site_unavailable.html {",
     "    internal;",
     "    alias /var/www/ghost-web-errors/unavailable.html;",
+    "}",
+    "",
+])
+
+
+# Laid out like a CDN origin under GHOST OS: Xray hands non-Reality traffic to nginx on a socket.
+H2_SITE = NL.join([
+    "server {",
+    "    listen 80 default_server;",
+    "    server_name cdn.example.org;",
+    "}",
+    "server {",
+    "        listen unix:/dev/shm/nginx.sock ssl http2 proxy_protocol default_server;",
+    "    server_name cdn.example.org;",
+    "    location / { return 200; }",
+    "}",
+    "server {",
+    "        listen unix:/dev/shm/nginx.sock ssl proxy_protocol;",
+    "    server_name ru.example.org;",
+    "}",
+    "server {",
+    "    listen 127.0.0.1:8443 ssl default_server;",
+    "}",
+    "server {",
+    "    listen 443 ssl http2;",
+    "    listen [::]:443 ssl http2;",
+    "    server_name both.example.org;",
+    "}",
+    "",
+])
+
+H2_SITE_AFTER = NL.join([
+    "server {",
+    "    listen 80 default_server;",
+    "    server_name cdn.example.org;",
+    "}",
+    "server {",
+    "        listen unix:/dev/shm/nginx.sock ssl proxy_protocol default_server;",
+    "        http2 on;",
+    "    server_name cdn.example.org;",
+    "    location / { return 200; }",
+    "}",
+    "server {",
+    "        listen unix:/dev/shm/nginx.sock ssl proxy_protocol;",
+    "        http2 on;",
+    "    server_name ru.example.org;",
+    "}",
+    "server {",
+    "    listen 127.0.0.1:8443 ssl default_server;",
+    "}",
+    "server {",
+    "    listen 443 ssl;",
+    "    http2 on;",
+    "    listen [::]:443 ssl;",
+    "    server_name both.example.org;",
+    "}",
+    "",
+])
+
+# Another site on 0.0.0.0:443 without the flag: the flag used to give it HTTP/2 as well.
+H2_NEIGHBOUR = NL.join(["server {", "    listen 0.0.0.0:443 ssl;", "    server_name other.example.org;", "}", ""])
+
+DEFAULT_CONF = NL.join([
+    "server {",
+    "    listen       80;",
+    "    server_name  localhost;",
+    "    location / {",
+    "        root   /usr/share/nginx/html;",
+    "        index  index.html index.htm;",
+    "    }",
     "}",
     "",
 ])
@@ -478,6 +570,7 @@ MENU_STUBS = r'''
 _nginx_host_state() { echo "${HOST:-none}"; }
 require_node() { [ -n "${NODE:-}" ]; }
 _nginx_host_upgrade() { echo host >> "$LOG"; false; echo "host after error" >> "$LOG"; }
+_nginx_host_tidy() { echo tidy >> "$LOG"; }
 _nginx_docker_upgrade() { echo docker >> "$LOG"; }
 _sctp_off() { echo sctp >> "$LOG"; }
 '''
@@ -491,7 +584,7 @@ class MenuTests(HostCase):
     def test_every_part_runs_and_a_failure_stops_only_its_own_part(self):
         rc, log = self.menu(HOST="vulnerable 1.24.0", NODE="1")
         self.assertNotEqual(rc, 0)
-        self.assertEqual(log, ["host", "docker", "sctp"])
+        self.assertEqual(log, ["host", "tidy", "docker", "sctp"])
 
     def test_server_without_nginx_still_gets_sctp(self):
         rc, log = self.menu()
@@ -527,6 +620,23 @@ class AuditTests(HostCase):
         self.assertEqual(self.audit(SCTP="pending")[0], ["_fix_reboot"])
         self.assertEqual(self.audit(SCTP="pending", AUD_REBOOT_LATER="1")[0], [])
 
+    def conf_audit(self, **env):
+        result = self.run_fn(AUDIT_STUBS + '_audit_nginx_host_conf; echo "FIX=${AUD_FIX_FN[*]}"; echo "WARN=$AUD_WARN"', **env)
+        self.assert_ok(result)
+        v = values(result.stdout)
+        return v["FIX"].split(), int(v["WARN"])
+
+    def test_config_leftovers_are_offered_as_fixes(self):
+        put(self.etc / "conf.d" / "site.conf", NL.join(["server {", "    listen 80;", "    listen 443 ssl http2;", "}", ""]))
+        put(self.etc / "conf.d" / "default.conf", DEFAULT_CONF)
+        fixes, warns = self.conf_audit(HOST="fixed 1.30.7", CONFFILE_MD5=md5(DEFAULT_CONF))
+        self.assertEqual((fixes, warns), (["_nginx_http2_on", "_nginx_default_off"], 2))
+
+    def test_clean_config_and_no_host_nginx(self):
+        self.assertEqual(self.conf_audit(HOST="fixed 1.30.7"), ([], 0))
+        put(self.etc / "conf.d" / "site.conf", "server {" + NL + "    listen 443 ssl http2;" + NL + "}" + NL)
+        self.assertEqual(self.conf_audit(), ([], 0))
+
 
 class GhostRewriteTests(HostCase):
     def test_rewrite_matches_what_was_done_by_hand(self):
@@ -542,6 +652,141 @@ class GhostRewriteTests(HostCase):
                 put(self.etc / "g.conf", "# GHOST OS managed nginx headers v1" + NL + line + NL)
                 result = self.run_fn('_nginx_ghost_file "$NGINX_ETC/g.conf" && echo YES || echo NO')
                 self.assertEqual(result.stdout.strip(), "NO")
+
+
+class TidyCase(HostCase):
+    """nginx.org is already in place; only the config is put in order, with a reload."""
+
+    def setUp(self):
+        super().setUp()
+        put(self.base / "ver", "1.30.7")
+        put(self.etc / "nginx.conf", "user nginx;" + NL)
+        (self.etc / "sites-enabled").mkdir()
+
+    def fix(self, fn, **env):
+        result = self.run_fn(f'_run_sub {fn}; echo "RC=$NF_RC"', **env)
+        return result, int(values(result.stdout)["RC"])
+
+    def reloads(self):
+        return self.log().count("systemctl reload nginx")
+
+    def backups(self):
+        return list((self.base / "bak").glob("nginx-conf-*"))
+
+
+class Http2Tests(TidyCase):
+    def site(self):
+        return self.etc / "sites-enabled" / "cdn.conf"
+
+    def test_flag_becomes_directive_for_every_site_on_that_address(self):
+        put(self.site(), H2_SITE)
+        put(self.etc / "conf.d" / "other.conf", H2_NEIGHBOUR)
+        spots = self.run_fn("_nginx_http2_listens").stdout.splitlines()
+        self.assertEqual([s.rsplit(":", 1)[1] for s in spots], ["18", "19", "6"])
+        result, rc = self.fix("_nginx_http2_on")
+        self.assertEqual(rc, 0, result.stdout + result.stderr)
+        self.assertEqual(self.site().read_text(), H2_SITE_AFTER)
+        self.assertEqual((self.etc / "conf.d" / "other.conf").read_text(), H2_NEIGHBOUR.replace(
+            "ssl;" + NL, "ssl;" + NL + "    http2 on;" + NL))
+        self.assertEqual(self.reloads(), 1)
+        self.assertEqual(self.run_fn("_nginx_http2_listens").stdout, "")
+        self.assertEqual(len((self.backups()[0] / "conf.list").read_text().splitlines()), 2)
+
+    def test_symlinked_site_is_edited_where_the_link_points(self):
+        target = self.base / "available" / "cdn.conf"
+        target.parent.mkdir()
+        put(target, H2_SITE)
+        try:
+            self.site().symlink_to(target)
+        except OSError:
+            self.skipTest("no symlinks here")
+        result, rc = self.fix("_nginx_http2_on")
+        self.assertEqual(rc, 0, result.stdout + result.stderr)
+        self.assertTrue(self.site().is_symlink())
+        self.assertEqual(target.read_text(), H2_SITE_AFTER)
+
+    def test_lost_http2_puts_the_files_back(self):
+        put(self.site(), H2_SITE)
+        result, rc = self.fix("_nginx_http2_on", H2_LOST="1")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("пропал HTTP/2", result.stderr)
+        self.assertEqual(self.site().read_text(), H2_SITE)
+        self.assertEqual(self.reloads(), 2)
+
+    def test_cancel_or_stopped_nginx_changes_nothing(self):
+        put(self.site(), H2_SITE)
+        for env in ({"NO": "1"}, {"DEAD": "1"}):
+            with self.subTest(env):
+                self.fix("_nginx_http2_on", **env)
+                self.assertEqual(self.site().read_text(), H2_SITE)
+                self.assertEqual(self.reloads(), 0)
+
+    def test_clean_config_is_left_alone(self):
+        put(self.site(), H2_SITE_AFTER)
+        result, rc = self.fix("_nginx_http2_on")
+        self.assertEqual(rc, 0)
+        self.assertEqual((self.reloads(), self.backups()), (0, []))
+
+    def test_explicit_setting_and_one_line_block_are_respected(self):
+        f = self.etc / "conf.d" / "x.conf"
+        put(f, NL.join([
+            "server {", "    listen 443 ssl http2;", "    http2 off;", "}",
+            "server { listen 443 ssl http2; server_name one.example.org; }", ""]))
+        result = self.run_fn('_nginx_http2_rewrite "$NGINX_ETC/conf.d/x.conf" 2,5 "*:443"')
+        self.assert_ok(result)
+        self.assertEqual(result.stdout, NL.join([
+            "server {", "    listen 443 ssl;", "    http2 off;", "}",
+            "server { listen 443 ssl; server_name one.example.org; }", ""]))
+
+
+class DefaultConfTests(TidyCase):
+    def setUp(self):
+        super().setUp()
+        self.default = self.etc / "conf.d" / "default.conf"
+        put(self.default, DEFAULT_CONF)
+        put(self.etc / "sites-enabled" / "site.conf", NL.join([
+            "server {", "    listen 80;", "    server_name a.example.org;", "}",
+            "server {", "    listen 443 ssl;", "    server_name a.example.org;", "}", ""]))
+
+    def stray(self, **env):
+        result = self.run_fn("_nginx_stray_default", **env)
+        self.assert_ok(result)
+        return result.stdout.strip()
+
+    def test_untouched_package_page_beside_own_sites_is_removed(self):
+        self.assertTrue(self.stray(CONFFILE_MD5=md5(DEFAULT_CONF)).endswith("/etc/nginx/conf.d/default.conf"))
+        result, rc = self.fix("_nginx_default_off", CONFFILE_MD5=md5(DEFAULT_CONF))
+        self.assertEqual(rc, 0, result.stdout + result.stderr)
+        self.assertFalse(self.default.exists())
+        self.assertEqual(self.reloads(), 1)
+        kept = list((self.backups()[0] / "conf").iterdir())
+        self.assertEqual([p.read_text() for p in kept], [DEFAULT_CONF])
+
+    def test_kept_when_edited_not_from_the_package_or_alone_on_port_80(self):
+        self.assertEqual(self.stray(CONFFILE_MD5="0" * 32), "")
+        self.assertEqual(self.stray(), "")
+        put(self.etc / "sites-enabled" / "site.conf", "server {" + NL + "    listen 443 ssl;" + NL + "}" + NL)
+        self.assertEqual(self.stray(CONFFILE_MD5=md5(DEFAULT_CONF)), "")
+
+    def test_failed_check_brings_it_back(self):
+        result, rc = self.fix("_nginx_default_off", CONFFILE_MD5=md5(DEFAULT_CONF), NGINX_T_FAIL="1")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.default.read_text(), DEFAULT_CONF)
+        self.assertEqual(self.reloads(), 0)
+
+
+class TidyMenuTests(TidyCase):
+    def test_item_9_tidies_only_what_is_there(self):
+        put(self.etc / "conf.d" / "default.conf", DEFAULT_CONF)
+        put(self.etc / "sites-enabled" / "cdn.conf", H2_SITE)
+        result = self.run_fn('_run_sub _nginx_host_tidy; echo "RC=$NF_RC"', CONFFILE_MD5=md5(DEFAULT_CONF))
+        self.assertEqual(values(result.stdout)["RC"], "0", result.stdout + result.stderr)
+        self.assertFalse((self.etc / "conf.d" / "default.conf").exists())
+        self.assertEqual((self.etc / "sites-enabled" / "cdn.conf").read_text(), H2_SITE_AFTER)
+        self.assertEqual(self.reloads(), 2)
+        (self.base / "log").unlink()
+        self.run_fn("_run_sub _nginx_host_tidy")
+        self.assertEqual(self.reloads(), 0)
 
 
 if __name__ == "__main__":

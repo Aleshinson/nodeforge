@@ -2573,6 +2573,28 @@ _nginx_probe_worse() {
   done
 }
 
+# Файлы, из которых nginx собирает конфиг (пути как в include: sites-enabled/…, а не цель ссылки).
+_nginx_conf_files() {
+  nginx -T 2>/dev/null | awk '/^# configuration file .*:$/ { f = $0; sub(/^# configuration file /, "", f); sub(/:$/, "", f); print f }' \
+    | sort -u || true
+}
+
+# Копия файла конфига $2 в бэкап $1, набор $3: по ней _nginx_conf_back вернёт содержимое.
+# Через cat: в sites-enabled обычно ссылки, а беречь и править надо то, на что они ведут.
+_nginx_conf_keep() {
+  mkdir -p "${1}/${3}"
+  cat "$2" > "${1}/${3}/$(tr / _ <<<"$2")"
+  printf '%s\n' "$2" >> "${1}/${3}.list"
+}
+
+_nginx_conf_back() {
+  local f
+  if [ ! -s "${1}/${2}.list" ]; then return 0; fi
+  # shellcheck disable=SC2094  # пишем в файлы из списка, а не в сам список
+  while IFS= read -r f; do cat "${1}/${2}/$(tr / _ <<<"$f")" > "$f"; done < "${1}/${2}.list"
+  rm -f "${1}/${2}.list"
+}
+
 # ----- GHOST OS: заголовки через headers-more -----
 # GHOST OS прячет заголовки модулем headers-more, а у nginx.org его нет. В файле GHOST OS
 # (метка «GHOST OS managed nginx headers») те же заголовки прячет proxy_hide_header.
@@ -2580,7 +2602,7 @@ _nginx_probe_worse() {
 # Загруженные файлы конфига с директивами headers-more.
 _nginx_more_files() {
   local f
-  nginx -T 2>/dev/null | sed -n 's/^# configuration file \(.*\):$/\1/p' | sort -u | while IFS= read -r f; do
+  _nginx_conf_files | while IFS= read -r f; do
     if grep -qsE '^[[:space:]]*more_[a-z_]+_headers[[:space:]]' "$f"; then printf '%s\n' "$f"; fi
   done || true
 }
@@ -2637,21 +2659,11 @@ _nginx_ghost_headers() {
   warn "GHOST OS прячет заголовки модулем headers-more, у nginx.org его нет."
   info "Те же заголовки спрячет proxy_hide_header. Свой «Server: nginx» останется, как у обычного сайта."
   if ! confirm "Переписать файлы GHOST OS ($(paste -sd' ' <<<"$files"))?"; then return 1; fi
-  mkdir -p "${bk}/ghost"
   while IFS= read -r f; do
-    cp -a "$f" "${bk}/ghost/$(tr / _ <<<"$f")"
-    printf '%s\n' "$f" >> "${bk}/ghost.list"
+    _nginx_conf_keep "$bk" "$f" ghost
     _nginx_ghost_rewrite "$f"
     log "Переписан ${f}"
   done <<<"$files"
-}
-
-_nginx_ghost_restore() {
-  local f
-  if [ ! -s "${1}/ghost.list" ]; then return 0; fi
-  # shellcheck disable=SC2094  # пишем в файлы из списка, а не в сам список
-  while IFS= read -r f; do cat "${1}/ghost/$(tr / _ <<<"$f")" > "$f"; done < "${1}/ghost.list"
-  rm -f "${1}/ghost.list"
 }
 
 # Вернуть прежний nginx: источники, пакеты, модули, конфиги — из бэкапа $1.
@@ -2729,7 +2741,7 @@ _nginx_org_prepare() {
     if [ "$rc" -ne 0 ]; then
       err "Конфиг сервера не проходит nginx -t на nginx ${cand%%-*}. Ничего не менял:"
       printf '%s\n' "$out" | tail -n 4 | sed 's/^/    /' >&2
-      _nginx_ghost_restore "$bk"
+      _nginx_conf_back "$bk" ghost
       _nginx_org_undo "$bk"
       return 1
     fi
@@ -2872,6 +2884,173 @@ _nginx_host_upgrade() {
   info "Бэкап для отката: ${bk}"
 }
 
+# ----- nginx на хосте: порядок в конфиге -----
+# Хвосты старых версий nginx и перехода на nginx.org. Правится без обрыва: nginx перечитывает конфиг.
+
+# awk: адрес сокета из строки listen. «443», «*:443» и «0.0.0.0:443» — один и тот же.
+NGINX_AWK_ADDR='function addr(s,  a) {
+  sub(/^[[:space:]]*listen[[:space:]]+/, "", s); split(s, a, /[[:space:];]+/); s = a[1]
+  if (s ~ /^[0-9]+$/) s = "*:" s
+  sub(/^0[.]0[.]0[.]0:/, "*:", s)
+  return s
+}'
+
+# Имена из $1, которые отвечают по HTTP/2.
+_nginx_h2_names() {
+  local n
+  for n in $1; do
+    if [ "$(curl -sk -o /dev/null --http2 --max-time 8 -w '%{http_version}' --resolve "${n}:443:127.0.0.1" "https://${n}/" || true)" = 2 ]; then
+      printf '%s\n' "$n"
+    fi
+  done
+}
+
+# Правка конфига без обрыва. Функция $2 (аргументы — дальше) правит файлы, каждый сперва
+# сохранив: _nginx_conf_keep <бэкап> <файл> conf. Затем nginx -t и reload; не прошло, сайты
+# отвечают хуже или пропал HTTP/2 — файлы назад.
+_nginx_conf_change() {
+  local q="$1" fn="$2" bk names before after="" h2 lost out why="" detail="" reloaded=0
+  shift 2
+  if ! systemctl is-active --quiet nginx; then
+    warn "nginx не запущен: конфиг правлю только у работающего, иначе не с чем сверить ответы."
+    return 1
+  fi
+  if ! confirm "${q} (без обрыва: nginx перечитает конфиг)?"; then warn "Отменено — конфиг не тронут."; return 0; fi
+  mkdir -p "$NGINX_BAK_ROOT"
+  # Своя папка на каждую правку: в пункте 9 они идут подряд и могут уложиться в одну секунду.
+  bk="$(mktemp -d "${NGINX_BAK_ROOT}/nginx-conf-$(date +%Y%m%d-%H%M%S)-XXXX")"
+  names="$(_nginx_host_names)"
+  before="$(_nginx_host_probe "$names")"
+  h2="$(_nginx_h2_names "$names")"
+  if ! "$fn" "$bk" "$@"; then why="не смог поправить файлы"
+  elif ! out="$(nginx -t 2>&1)"; then why="конфиг не проходит nginx -t"; detail="$(tail -n 3 <<<"$out")"
+  elif ! systemctl reload nginx; then why="nginx не перечитал конфиг"
+  else
+    reloaded=1
+    sleep 2
+    after="$(_nginx_host_probe "$names")"
+    detail="$(_nginx_probe_worse "$before" "$after")"
+    lost="$(comm -23 <(printf '%s\n' "$h2" | sort) <(_nginx_h2_names "$names" | sort) | sed '/^$/d')"
+    if [ -n "$detail" ]; then why="сайты отвечают хуже прежнего"
+    elif [ -n "$lost" ]; then why="пропал HTTP/2: $(paste -sd' ' <<<"$lost")"; fi
+  fi
+  if [ -n "$why" ]; then
+    err "Не вышло: ${why}. Возвращаю конфиг."
+    if [ -n "$detail" ]; then printf '%s\n' "$detail" | sed 's/^/    /' >&2; fi
+    _nginx_conf_back "$bk" conf
+    if [ "$reloaded" = 1 ]; then systemctl reload nginx || true; fi
+    return 1
+  fi
+  if [ -n "$names" ]; then info "Сайты отвечают как раньше: ${after}"; fi
+  info "Бэкап для отката: ${bk}"
+}
+
+# Заглушка пакета nginx.org («Welcome to nginx!») рядом со своими сайтами: её файл никто не
+# правил, а 80-й порт слушают и другие сайты. Пакет кладёт её при переходе на nginx.org; пункт 9
+# её убирает, но у переведённых раньше она осталась. Печатает путь, если она есть.
+_nginx_stray_default() {
+  local f="${NGINX_ETC}/conf.d/default.conf" sum
+  if [ ! -f "$f" ]; then return 0; fi
+  sum="$(dpkg-query -W -f='${Conffiles}' nginx 2>/dev/null | awk -v f="$f" '$1 == f { print $2 }' || true)"
+  if [ -z "$sum" ] || [ "$sum" != "$(md5sum < "$f" | cut -d' ' -f1)" ]; then return 0; fi
+  nginx -T 2>/dev/null | awk -v f="$f" "$NGINX_AWK_ADDR"'
+    /^# configuration file .*:$/ { cur = $0; sub(/^# configuration file /, "", cur); sub(/:$/, "", cur); next }
+    cur != f {
+      c = $0; sub(/#.*/, "", c)
+      if (c ~ /^[[:space:]]*listen[[:space:]]/ && addr(c) ~ /(^|:)80$/) { print f; exit }
+    }' || true
+}
+
+_nginx_default_drop() { _nginx_conf_keep "$1" "$2" conf; rm -f "$2"; log "Убран ${2} (копия в бэкапе)."; }
+
+_nginx_default_off() {
+  local f
+  f="$(_nginx_stray_default)"
+  if [ -z "$f" ]; then ok "Заглушки пакета nginx.org рядом с сайтами нет."; return 0; fi
+  info "${f}: заглушка пакета nginx.org («Welcome to nginx!»), сайтам она не нужна."
+  _nginx_conf_change "Убрать заглушку nginx.org" _nginx_default_drop "$f"
+}
+
+# Устаревший «listen … http2» («файл:строка»), как его называет nginx -t. Предупреждение бывает
+# только у nginx 1.25.1 и новее: там HTTP/2 включает отдельная директива http2.
+_nginx_http2_listens() {
+  # Каждое предупреждение nginx -t печатает дважды: через error_log и от себя.
+  nginx -t 2>&1 | grep -F '"listen ... http2" directive is deprecated' | grep -oE '[^ ]+:[0-9]+$' | sort -u || true
+}
+
+# Файл $1 → stdout: «http2» снят со строк $2 (номера через запятую), «http2 on;» — в каждом блоке
+# server, что слушает адрес из $3. Флаг в listen включал HTTP/2 всему адресу, директива — только
+# своему блоку: без неё соседний сайт на том же адресе остался бы без HTTP/2. Блок, где http2 уже
+# задан (on или off), остаётся при своём.
+_nginx_http2_rewrite() {
+  awk -v lines="$2" -v addrs="$3" "$NGINX_AWK_ADDR"'
+    function depth(s) { return gsub(/[{]/, "{", s) - gsub(/[}]/, "}", s) }
+    BEGIN {
+      n = split(lines, t, ","); for (i = 1; i <= n; i++) tl[t[i]] = 1
+      n = split(addrs, t, " "); for (i = 1; i <= n; i++) ta[t[i]] = 1
+    }
+    FNR == 1 { pass++; d = 0; sid = 0 }
+    {
+      c = $0; sub(/#.*/, "", c)
+      if (!sid && c ~ /(^|[[:space:];])server[[:space:]]*[{]/) { sid = FNR; sd = d }
+      lst = c ~ /^[[:space:]]*listen[[:space:]]/
+    }
+    pass == 1 {
+      if (c ~ /^[[:space:]]*http2[[:space:]]/) has[sid] = 1
+      if (lst && (addr(c) in ta)) want[sid] = 1
+    }
+    pass == 2 {
+      line = $0
+      if (FNR in tl) { sub(/[[:space:]]+http2;/, ";", line); sub(/[[:space:]]+http2[[:space:]]+/, " ", line) }
+      print line
+      # Не после «server { listen …; }» в одну строку: «http2 on;» оказался бы за блоком.
+      if (lst && want[sid] && !has[sid] && !done[sid] && (!sid || d + depth(c) > sd)) {
+        ind = $0; sub(/[^[:space:]].*/, "", ind); print ind "http2 on;"; done[sid] = 1
+      }
+    }
+    { d += depth(c); if (sid && d <= sd) sid = 0 }
+  ' "$1" "$1"
+}
+
+# $2 — места «файл:строка», $3 — их адреса. Правит каждый файл, где эти адреса слушает хоть один блок.
+_nginx_http2_apply() {
+  local bk="$1" spots="$2" addrs="$3" f lines tmp
+  tmp="$(mktemp)"
+  while IFS= read -r f; do
+    lines="$(awk -v f="$f" '{ n = match($0, /:[0-9]+$/); if (substr($0, 1, n - 1) == f) { printf "%s%s", s, substr($0, n + 1); s = "," } }' <<<"$spots")"
+    if [ -z "$lines" ] && ! grep -qE '^[[:space:]]*listen[[:space:]]' "$f"; then continue; fi
+    _nginx_http2_rewrite "$f" "$lines" "$addrs" > "$tmp"
+    if ! cmp -s "$tmp" "$f"; then
+      _nginx_conf_keep "$bk" "$f" conf
+      cat "$tmp" > "$f"
+      log "Поправлен ${f}"
+    fi
+  done < <(_nginx_conf_files)
+  rm -f "$tmp"
+}
+
+_nginx_http2_on() {
+  local spots s addrs=""
+  spots="$(_nginx_http2_listens)"
+  if [ -z "$spots" ]; then ok "Устаревшего «listen … http2» в конфиге nginx нет."; return 0; fi
+  while IFS= read -r s; do
+    addrs="${addrs} $(sed -n "${s##*:}p" "${s%:*}" | awk "$NGINX_AWK_ADDR"' { print addr($0) }')"
+  done <<<"$spots"
+  info "«listen … http2» устарел с nginx 1.25.1: HTTP/2 включает «http2 on;» в блоке server."
+  _nginx_conf_change "Перевести «listen … http2» на «http2 on;» (мест: $(wc -l <<<"$spots"))" _nginx_http2_apply "$spots" "$addrs"
+}
+
+# Пункт 9: хвосты в конфиге nginx на хосте. Каждая правка сама по себе.
+_nginx_host_tidy() {
+  local rc=0
+  if [ -n "$(_nginx_stray_default)" ]; then _run_sub _nginx_default_off; rc="$NF_RC"; fi
+  if [ -n "$(_nginx_http2_listens)" ]; then
+    _run_sub _nginx_http2_on
+    if [ "$NF_RC" -ne 0 ]; then rc="$NF_RC"; fi
+  fi
+  return "$rc"
+}
+
 # ----- SCTP: вторая ступень nginx2root -----
 
 _sctp_builtin() { grep -qsE '/sctp/sctp[.]ko' "/lib/modules/$(uname -r)/modules.builtin"; }
@@ -2939,6 +3118,8 @@ block_nginx_upgrade() {
     found=1
     _run_sub _nginx_host_upgrade
     if [ "$NF_RC" -ne 0 ]; then rc="$NF_RC"; fi
+    _run_sub _nginx_host_tidy
+    if [ "$NF_RC" -ne 0 ]; then rc="$NF_RC"; fi
   fi
   if require_node >/dev/null 2>&1; then
     found=1
@@ -2989,6 +3170,23 @@ _audit_nginx_cve() {
         _a_fix "Запретить модуль SCTP (серверу не нужен)" 0 _sctp_off
       fi ;;
   esac
+}
+
+_audit_nginx_host_conf() {
+  local spots stray
+  if [ "$(_nginx_host_state)" = none ]; then return 0; fi
+  step "nginx на хосте: конфиг"
+  spots="$(_nginx_http2_listens)"
+  stray="$(_nginx_stray_default)"
+  if [ -n "$spots" ]; then
+    _a_warn "Устаревший «listen … http2», nginx -t ругается: $(paste -sd' ' <<<"$spots")"
+    _a_fix "«listen … http2» → «http2 on;» (без обрыва, откат сам)" 0 _nginx_http2_on
+  fi
+  if [ -n "$stray" ]; then
+    _a_warn "${stray}: заглушка пакета nginx.org («Welcome to nginx!») рядом со своими сайтами"
+    _a_fix "Убрать заглушку nginx.org (без обрыва, откат сам)" 0 _nginx_default_off
+  fi
+  if [ -z "$spots$stray" ]; then _a_ok "Устаревших директив и заглушки nginx.org нет"; fi
 }
 
 # ----- t) Версия ноды: откат remnanode на нужную версию -----
@@ -7638,6 +7836,7 @@ _audit_run() {
   _audit_system
   _audit_kernel_cve
   _audit_nginx_cve
+  _audit_nginx_host_conf
   _audit_network
   _audit_routes
   _audit_geo
