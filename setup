@@ -1020,6 +1020,46 @@ _node_domain() {
   awk '$1 == "server_name" && $2 != "_;" { sub(/;$/, "", $2); print $2; exit }' "$(_node_nginx_conf)"
 }
 
+# docker compose up -d в папке стека ноды $1. Код ≠ 0 — контейнеры не поднялись, и шаг
+# установки должен упасть: иначе он молча идёт дальше, а следующие шаги работают без ноды.
+_node_compose_up() {
+  ( cd "$1" && docker compose up -d ) && return 0
+  err "docker compose up -d в ${1} не удался — контейнеры ноды не поднялись (см. вывод выше)."
+  err "Чаще всего не скачались образы с Docker Hub (из РФ бывает очень медленно) — повтори шаг."
+  return 1
+}
+
+# Штатные geoip.dat/geosite.dat — в папку ассетов $1 из ОБРАЗА ноды (после require_node).
+# Из контейнера нельзя: его может ещё не быть, а после bind-mount в нём видна сама папка
+# ассетов. Файлы, которые в папке уже есть, не трогаю (свежий geosite кладёт шаг и cron).
+_node_stock_assets() {
+  local assets="$1" img c tmp f rc=0
+  img="$(_compose_service_key "${NODE_DIR}/docker-compose.yml" "$NODE_SERVICE" image)"
+  if [ -z "$img" ]; then
+    err "Не нашёл образ сервиса ${NODE_SERVICE} в ${NODE_DIR}/docker-compose.yml."
+    return 1
+  fi
+  if ! c="$(docker create "$img" 2>/dev/null)" || [ -z "$c" ]; then
+    err "Не получилось взять файлы из образа ${img} (docker create) — образ не скачан?"
+    return 1
+  fi
+  tmp="$(mktemp -d)"
+  docker cp "${c}:/usr/local/share/xray/." "${tmp}/" >/dev/null || rc=1
+  docker rm "$c" >/dev/null 2>&1 || true
+  for f in "$tmp"/*.dat; do
+    [ -e "$f" ] || continue
+    [ -e "${assets}/${f##*/}" ] || cp "$f" "${assets}/"
+  done
+  rm -rf "$tmp"
+  for f in geoip.dat geosite.dat; do
+    if [ ! -s "${assets}/${f}" ]; then
+      err "В папке ассетов нет ${f} (из образа ${img} не скопировался) — без него Xray не стартует."
+      rc=1
+    fi
+  done
+  return "$rc"
+}
+
 # Домен $1, SECRET_KEY $2 и токен Cloudflare $3 — из вопросов пункта «i». Ноду не ждём:
 # конфиг панели ссылается на RU-списки и логи, без них Xray не стартует. Проверка —
 # отдельным шагом после 6 и 7.
@@ -1027,7 +1067,15 @@ block_node_own() {
   local domain="$1" key="$2" token="${3:-}" cert
   fw_load
   if require_node >/dev/null 2>&1; then
-    info "Нода уже стоит (${NODE_DIR}, контейнер ${NODE_CONTAINER}) — ничего не переставляю."
+    if [ -n "$(docker ps -aq --filter "name=^${NODE_CONTAINER}\$" 2>/dev/null)" ]; then
+      info "Нода уже стоит (${NODE_DIR}, контейнер ${NODE_CONTAINER}) — ничего не переставляю."
+      return 0
+    fi
+    # Стек записан, а контейнера нет — прошлый запуск шага оборвался на docker compose up.
+    info "Стек ноды уже записан (${NODE_DIR}), а контейнера ${NODE_CONTAINER} нет — поднимаю его."
+    log "Поднимаю ноду (${NODE_DIR})."
+    _node_compose_up "$NODE_DIR" || return 1
+    _cert_hook_ensure
     return 0
   fi
   if [ -z "$domain" ] || [ -z "$key" ]; then
@@ -1043,7 +1091,7 @@ block_node_own() {
   _node_cert cert "$domain" "$token"
   _node_write_stack "$domain" "$cert" "$key"
   log "Поднимаю ноду (${NF_NODE_DIR})."
-  ( cd "$NF_NODE_DIR" && docker compose up -d )
+  _node_compose_up "$NF_NODE_DIR" || return 1
   _cert_hook_ensure
   info "Xray запустится после RU-списков и логов (шаги 6 и 7) — тогда и проверю ноду."
   info "Сайт пока заглушка — настоящий поставит шаг «h»."
@@ -1081,9 +1129,9 @@ block_rublock() {
   assets="$(_node_assets_dir)"
   geo="$(dirname "$assets")/update-geo.sh"
 
-  log "Готовлю папку ассетов (${assets}) и копирую штатные geoip/geosite из контейнера."
+  log "Готовлю папку ассетов (${assets}) и кладу штатные geoip/geosite из образа ноды."
   mkdir -p "$assets"
-  docker cp "${NODE_CONTAINER}:/usr/local/share/xray/." "${assets}/"
+  _node_stock_assets "$assets" || return 1
 
   log "Скачиваю RU-списки (runetfreedom)."
   wget -qO "${assets}/geosite-ru.dat" \
@@ -1111,7 +1159,7 @@ block_rublock() {
   compose_add_volume "${assets}:/usr/local/share/xray"
 
   log "Пересоздаю контейнер."
-  ( cd "$NODE_DIR" && docker compose up -d )
+  _node_compose_up "$NODE_DIR" || return 1
   sleep 3
   cnt="$(docker exec "$NODE_CONTAINER" sh -c 'ls /usr/local/share/xray/*.dat 2>/dev/null | wc -l' 2>/dev/null || echo 0)"
 log "В контейнере .dat-файлов: ${cnt} (ожидаем 4)."
@@ -1195,10 +1243,7 @@ block_logs() {
 
   compose_add_volume "/var/log/remnanode:/var/log/remnanode" || true
 
-  (
-    cd "$NODE_DIR"
-    docker compose up -d
-  )
+  _node_compose_up "$NODE_DIR" || return 1
 
   log "Ставлю logrotate + zstd."
   wait_for_apt
@@ -8756,6 +8801,10 @@ block_install() {
   local i=0 id name fn ans resume="" total="${#NF_INSTALL_STEPS[@]}"
   NF_INSTALL_NODE=""
   unset "${!NF_IN_@}"
+  if [ -z "${TMUX:-}" ] && [ -z "${STY:-}" ]; then
+    warn "Установка идёт в этом окне SSH: оборвётся связь — остановится и она."
+    info "Надёжнее запускать в tmux. Если всё же оборвалось — зайди и снова выбери «i»: продолжит с того же шага."
+  fi
   if [ -s "$NF_INSTALL_STATE" ]; then read -r resume NF_INSTALL_NODE < "$NF_INSTALL_STATE"; fi
   if [ -n "$resume" ]; then
     i="$(_install_index "$resume")"

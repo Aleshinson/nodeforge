@@ -620,6 +620,55 @@ sleep() { echo SLEPT; }
         self.assertIn("RC=1", result.stdout)
         self.assertNotIn("DOCKER:", result.stdout)
 
+    def test_failed_compose_up_fails_the_own_node_step(self):
+        # Images that never arrived from Docker Hub: the step must stop, not hand steps 6-7 a node without containers.
+        result = self.own('require_node() { return 1; }; _cert_hook_ensure() { echo HOOK; }; '
+                          'docker() { echo "DOCKER:$*"; [ "$1" != compose ]; }; '
+                          '( set -eo pipefail; block_node_own "$2" "$3" tok123 ); echo "RC=$?"', DOMAIN, SECRET)
+        self.assertIn("RC=1", result.stdout)
+        self.assertIn("DOCKER:compose up -d", result.stdout)
+        self.assertNotIn("HOOK", result.stdout)
+        self.assertIn("не поднялись", result.stdout + result.stderr)
+
+    def test_retry_brings_up_a_written_stack_without_containers(self):
+        # The compose file alone makes require_node succeed; a retry must start the stack, not skip it.
+        result = self.own('require_node() { NODE_DIR="$NF_NODE_DIR"; NODE_SERVICE=remnanode; NODE_CONTAINER=remnanode; }; '
+                          '_cert_hook_ensure() { echo HOOK; }; docker() { [ "$1" = ps ] && return 0; echo "DOCKER:$*"; }; '
+                          '( set -eo pipefail; block_node_own "" "" ); echo "RC=$?"')
+        self.assertIn("RC=0", result.stdout)
+        self.assertIn("DOCKER:compose up -d", result.stdout)
+        self.assertIn("HOOK", result.stdout)
+        self.assertNotIn("CERT:", result.stdout)
+        self.assertNotIn("STACK:", result.stdout)
+
+    def test_stock_geo_files_come_from_the_image_and_fresh_ones_stay(self):
+        node, _ = self.stack()
+        image = self.base / "image"
+        assets = self.base / "assets"
+        image.mkdir()
+        assets.mkdir()
+        put(image / "geoip.dat", "stock-geoip")
+        put(image / "geosite.dat", "stock-geosite")
+        put(assets / "geosite.dat", "fresh-geosite")
+        result = self.bash('D="$1"; IMG="$2"; '
+                           'require_node() { NODE_DIR="$D"; NODE_SERVICE=remnanode; NODE_CONTAINER=remnanode; }; '
+                           'docker() { case "$1" in create) echo "$2" > "$IMG/../created"; echo cid1 ;; '
+                           'cp) cp -r "$IMG"/. "$3" ;; esac; }; '
+                           'require_node; _node_stock_assets "$3"; echo "RC=$?"', node, image, assets)
+        self.assertIn("RC=0", result.stdout, result.stderr)
+        self.assertTrue((self.base / "created").read_text().startswith("remnawave/node"))
+        self.assertEqual((assets / "geoip.dat").read_text(), "stock-geoip")
+        self.assertEqual((assets / "geosite.dat").read_text(), "fresh-geosite")
+
+    def test_stock_geo_files_missing_fail_the_ru_step(self):
+        node, _ = self.stack()
+        assets = self.base / "assets"
+        assets.mkdir()
+        result = self.bash('D="$1"; require_node() { NODE_DIR="$D"; NODE_SERVICE=remnanode; NODE_CONTAINER=remnanode; }; '
+                           'docker() { return 1; }; require_node; _node_stock_assets "$2"; echo "RC=$?"', node, assets)
+        self.assertIn("RC=1", result.stdout)
+        self.assertFalse((assets / "geoip.dat").exists())
+
     def test_node_check_step_takes_the_domain_from_nginx(self):
         node, _ = self.stack()
         result = self.bash('D="$1"; require_node() { NODE_DIR="$D"; NODE_SERVICE=remnanode; NODE_CONTAINER=remnanode; }; '
