@@ -336,7 +336,7 @@ _install_protect
         self.assertIn("APPLY", result.stdout)
         text = registry.read_text()
         for line in ('NODE_PORT="2222"', 'TCP_PORTS="443"', 'UDP_PORTS="443"', 'PANEL_IPS="198.51.100.7"',
-                     'ENABLE_BLOCKLISTS="1"', 'BLOCK_TOR="1"', 'SSH_PORT="22022"', 'EXTRA_TCP="80"'):
+                     'ENABLE_BLOCKLISTS="1"', 'BLOCK_TOR="1"', 'SSH_PORT="22022"', 'EXTRA_TCP=""'):
             self.assertIn(line, text)
 
     def test_beszel_gets_auto_update_from_the_answers(self):
@@ -436,27 +436,30 @@ class ChecksTests(BashCase):
 
 
 class HttpPortTests(BashCase):
-    def open_port(self, chain):
+    def close_port(self, registry_text, chain):
         registry = self.base / "firewall.env"
-        put(registry, 'EXTRA_TCP="8443"' + NL)
+        put(registry, registry_text)
         result = self.bash('''
 FW_ENV="$1" CHAIN="$2"
 fw_init() { :; }
 nft() { if [ "$2" = table ]; then return 0; fi; printf '%s' "$CHAIN"; }
 apply_firewall() { echo APPLY; }
-_node_http_open_port
+_node_http_close_port
 ''', registry, chain)
         self.assert_ok(result)
-        self.assertIn('EXTRA_TCP="80,8443"', registry.read_text())
-        return result
+        self.assertNotIn("APPLY", result.stdout)
+        return registry.read_text(), result
 
-    def test_open_port_80_does_not_rebuild_firewall(self):
+    def test_close_port_80_leaves_live_rule_to_next_rebuild(self):
         chain = NL.join(["        tcp dport 443 ct state new accept", "        tcp dport 80 ct state new accept"])
-        self.assertNotIn("APPLY", self.open_port(chain).stdout)
+        text, result = self.close_port('EXTRA_TCP="80,8443"' + NL, chain)
+        self.assertIn('EXTRA_TCP="8443"', text)
+        self.assertIn("пересборке", result.stdout + result.stderr)
 
-    def test_missing_port_80_still_rebuilds_firewall(self):
-        chain = NL.join(["        tcp dport 8080 ct state new accept", "        tcp dport 80 ct state new meter cc4_80"])
-        self.assertIn("APPLY", self.open_port(chain).stdout)
+    def test_close_port_without_80_changes_nothing(self):
+        text, result = self.close_port('EXTRA_TCP="8443"' + NL, "")
+        self.assertIn('EXTRA_TCP="8443"', text)
+        self.assertNotIn("пересборке", result.stdout + result.stderr)
 
 
 class OwnNodeTests(BashCase):
@@ -581,7 +584,9 @@ class OwnNodeTests(BashCase):
         j = self.bash('_node_http_tool prepare "$1" "$2"', inspect, candidate)
         self.assert_ok(j)
         self.assertIn(DOMAIN, j.stdout)
-        self.assertIn("return 301 https://" + DOMAIN, candidate.read_text())
+        self.assertEqual(j.stdout.split()[-1], "closed")
+        self.assertNotIn("listen 80", candidate.read_text())
+        self.assertIn("Strict-Transport-Security", candidate.read_text())
         h = self.bash('_site_tool context "$1"', inspect)
         self.assert_ok(h)
         self.assertEqual(h.stdout.splitlines()[0], DOMAIN)

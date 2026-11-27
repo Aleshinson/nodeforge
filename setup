@@ -717,7 +717,7 @@ block_remnanode() {
   if confirm "Перезапустить ${NODE_CONTAINER} (docker compose down && up -d в ${NODE_DIR})?"; then
     ( cd "$NODE_DIR" && docker compose down && docker compose up -d )
   fi
-  info "После подключения ноды к панели и включения Reality на 443 выполни j: HTTP 301 + HSTS."
+  info "После подключения ноды к панели и включения Reality на 443 выполни j: HTTPS + HSTS, 80/tcp закрыт."
 }
 
 # Установщик eGames, затем единый фаервол и том логов. Контейнер не перезапускает:
@@ -1953,8 +1953,10 @@ block_camouflage() {
   _site_choose "$target" "$sni" /root/nodeforge-bak "$ngx" "$variant"
 }
 
-# ----- j) HTTP 301 + HSTS для selfsteal-ноды -----
-# Python встроен в setup: однофайловый запуск с GitHub остаётся рабочим.
+# ----- j) HTTPS + HSTS для selfsteal-ноды, 80/tcp закрыт -----
+# На 80 заглушка отвечала «301 https://<домен>» и на голый IP: любой сканер узнавал имя
+# пула, а по имени — все его адреса. Поэтому HTTP-редирект на домен убираем, TLS 1.2/1.3
+# и HSTS остаются. Python встроен в setup: однофайловый запуск с GitHub остаётся рабочим.
 _node_http_tool() {
   python3 - "$@" <<'PY'
 import json
@@ -2057,40 +2059,54 @@ def prepare(filename, output):
         if node is site or children(node, 'add_header'):
             upsert(node, 'add_header', 'add_header Strict-Transport-Security "max-age=31536000" always;', header=True)
 
-    port80 = [s for s in servers if any(re.search(r'(?:^|:)80$', n['words'][1])
-              for n in children(s, 'listen') if len(n['words']) > 1)]
+    def public(address):
+        host = address.rpartition(':')[0]
+        return not (address.startswith('unix:') or host.startswith('127.') or host in ('[::1]', 'localhost'))
+
+    def http_listens(server):
+        return [n['words'][1] for n in children(server, 'listen')
+                if len(n['words']) > 1 and re.search(r'(?:^|:)80$', n['words'][1])]
+
+    port80 = [s for s in servers if any(public(a) for a in http_listens(s))]
     matching = [s for s in port80 if any(domain in n['words'][1:] for n in children(s, 'server_name'))]
     if len(matching) > 1:
         raise ValueError('Несколько HTTP-серверов для домена заглушки.')
-    redirect = 'return 301 https://' + domain + '$request_uri;'
+    for server in port80:
+        if server not in matching and domain in text[server['start']:server['end']]:
+            raise ValueError('Другой server на порту 80 называет домен заглушки; закройте 80 вручную.')
+    closed = len(port80) == len(matching)
     if matching:
         server = matching[0]
         if server in tls or [n['words'] for n in children(server, 'server_name')] != [['server_name', domain]]:
-            raise ValueError('Порт 80 делится с другим доменом или TLS; настройте редирект вручную.')
-        listeners = children(server, 'listen')
-        addresses = [n['words'][1] for n in listeners]
-        if any(a not in ('80', '0.0.0.0:80', '*:80', '[::]:80') for a in addresses):
-            raise ValueError('HTTP привязан к отдельному IP: нужен публичный listen 80; проверьте конфиг вручную.')
-        if not any(a in ('80', '0.0.0.0:80', '*:80') for a in addresses):
-            edits.append((server['close'], server['close'], '\n    listen 80;\n'))
-        locations = [n for n in children(server, 'location') if n['words'][1:] == ['/']]
-        if children(server, 'return'):
-            upsert(server, 'return', redirect)
-        elif len(locations) == 1:
-            upsert(locations[0], 'return', redirect)
-        elif not locations:
-            edits.append((server['close'], server['close'], '\n    location / { ' + redirect + ' }\n'))
+            raise ValueError('Порт 80 делится с другим доменом или TLS; закройте 80 вручную.')
+        if not all(public(a) for a in http_listens(server)):
+            raise ValueError('HTTP слушает и наружу, и на localhost; закройте 80 вручную.')
+        rest = [n for n in server['children'] if n['words'][0] not in ('listen', 'server_name', 'return')
+                and not (n['words'][0] == 'location' and n['words'][1:] == ['/'])]
+        if not rest:
+            # Только редирект: server уходит целиком вместе с отступом перед ним, 80 никто не слушает.
+            start = server['start']
+            while start and text[start - 1].isspace():
+                start -= 1
+            edits.append((start, server['end'], ''))
         else:
-            raise ValueError('Неоднозначный location / на порту 80.')
-    else:
-        # Append after the TLS server: existing XHTTP/gRPC helpers target the first server.
-        block = '\nserver {\n    listen 80;\n    server_name ' + domain + ';\n    location / { ' + redirect + ' }\n}\n'
-        edits.append((scope['close'], scope['close'], block))
+            # ACME и другие location остаются; на прочее — 444 (закрыть без ответа), имя не называем.
+            closed = False
+            locations = [n for n in children(server, 'location') if n['words'][1:] == ['/']]
+            if children(server, 'return'):
+                upsert(server, 'return', 'return 444;')
+            elif len(locations) == 1:
+                upsert(locations[0], 'return', 'return 444;')
+            elif not locations:
+                edits.append((server['close'], server['close'], '\n    location / { return 444; }\n'))
+            else:
+                raise ValueError('Неоднозначный location / на порту 80.')
     for start, end, replacement in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
         text = text[:start] + replacement + text[end:]
     Path(output).write_text(text, encoding='utf-8')
     print(path.as_posix())
     print(domain)
+    print('closed' if closed else 'open')
 
 
 def check_headers(filename, scheme, domain):
@@ -2101,8 +2117,8 @@ def check_headers(filename, scheme, domain):
         if sep:
             headers[key.lower()] = value.strip()
     if scheme == 'http':
-        if not lines or lines[0].split()[1:2] != ['301'] or headers.get('location') != 'https://' + domain + '/':
-            raise ValueError('HTTP: нужен 301 на https://' + domain + '/.')
+        if domain in headers.get('location', ''):
+            raise ValueError('HTTP: порт 80 называет домен ' + domain + ' в Location.')
     else:
         hsts = re.search(r'(?:^|;)\s*max-age=(\d+)', headers.get('strict-transport-security', ''), re.I)
         if not hsts or int(hsts[1]) < 15552000:
@@ -2123,11 +2139,16 @@ PY
 }
 
 _node_http_probe() {
-  local sni="$1" headers rc=0 version
+  local sni="$1" headers rc=0 version url
   headers="$(mktemp)" || return 1
-  curl --noproxy '*' -fsS --max-time 10 -o /dev/null -D "$headers" \
-    --resolve "${sni}:80:127.0.0.1" "http://${sni}/" \
-    && _node_http_tool headers "$headers" http "$sni" || rc=1
+  # 80/tcp: молчание (порт закрыт, 444) — норма; ответил — значит без домена заглушки.
+  for url in "http://127.0.0.1/" "http://${sni}/"; do
+    : > "$headers"
+    if curl --noproxy '*' -s --max-time 10 -o /dev/null -D "$headers" \
+      --resolve "${sni}:80:127.0.0.1" "$url"; then
+      _node_http_tool headers "$headers" http "$sni" || rc=1
+    fi
+  done
   for version in 1.2 1.3; do
     curl --noproxy '*' -fsS --max-time 10 -o /dev/null -D "$headers" \
       --tlsv"${version}" --tls-max "$version" --resolve "${sni}:443:127.0.0.1" "https://${sni}/" \
@@ -2142,21 +2163,23 @@ _na_tcp_open() {
   nft list chain inet na_filter input 2>/dev/null | grep -qE "(^|[[:space:]])tcp dport ${1} ct state new accept"
 }
 
-_node_http_open_port() {
+# 80/tcp больше не сервисный порт: убрать из реестра. Живое правило na_filter снимет
+# следующая пересборка фаервола, а до неё на 80 никто не слушает и ядро сразу отвечает
+# отказом. Ронять SYN на 80 прямо сейчас незачем: молча отброшенные повторы автобан считает сканом.
+_node_http_close_port() {
   fw_load || return 1
-  # Only add the HTTP port; NODE_PORT, PANEL_IPS and all custom ports stay intact.
-  fw_set EXTRA_TCP "$(_merge_ports "${EXTRA_TCP:-}" 80)" || return 1
-  if command -v nft >/dev/null 2>&1 && nft list table inet na_filter >/dev/null 2>&1; then
-    # Already open: a protect rerun would only re-download node-accelerator and re-arm safety.
-    if _na_tcp_open 80; then
-      ok "80/tcp уже открыт в na_filter."
-      return 0
-    fi
-    apply_firewall || return 1
-  elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
-    ufw allow 80/tcp || return 1
-  else
-    warn "80/tcp записан в реестр. na_filter/UFW не активен — проверьте внешний фаервол хостера."
+  case ",${EXTRA_TCP:-},${TCP_PORTS:-}," in
+    *,80,*) ;;
+    *) ok "80/tcp в реестре портов нет."; return 0 ;;
+  esac
+  fw_set EXTRA_TCP "$(_drop_port "${EXTRA_TCP:-}" 80)" || return 1
+  case ",${TCP_PORTS:-}," in *,80,*) fw_set TCP_PORTS "$(_drop_port "$TCP_PORTS" 80)" || return 1 ;; esac
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    ufw delete allow 80/tcp >/dev/null 2>&1 || true
+  fi
+  ok "80/tcp убран из реестра портов."
+  if _na_tcp_open 80; then
+    info "Правило na_filter для 80/tcp снимется при следующей пересборке фаервола; пока на 80 никто не слушает — отказ сразу."
   fi
 }
 
@@ -2165,8 +2188,8 @@ block_http_hardening() (
   require_node || return 1
   command -v python3 >/dev/null 2>&1 || { err "Нужен python3 (apt install python3)."; return 1; }
   command -v flock >/dev/null 2>&1 || { err "Нужен flock (apt install util-linux)."; return 1; }
-  local backup_base="${1:-/root/nodeforge-bak}" ngx work context f sni backup="" armed=0 attempt good=0
-  local -a containers
+  local backup_base="${1:-/root/nodeforge-bak}" ngx work context f sni state backup="" armed=0 attempt good=0
+  local -a containers ctx
   mapfile -t containers < <(docker ps --filter "label=com.docker.compose.project.working_dir=${NODE_DIR}" \
     --format '{{.ID}} {{.Image}}' | awk '$2 ~ /(^|\/)nginx(:|@|$)/ {print $1}')
   [ "${#containers[@]}" -eq 1 ] || { err "Нужен один работающий nginx в compose-проекте ноды."; return 1; }
@@ -2186,11 +2209,12 @@ block_http_hardening() (
   trap 'exit 130' HUP INT TERM
   docker inspect "$ngx" > "$work/inspect.json" || return 1
   context="$(_node_http_tool prepare "$work/inspect.json" "$work/nginx.conf")" || return 1
-  f="${context%%$'\n'*}"; sni="${context#*$'\n'}"
+  mapfile -t ctx <<<"$context"; f="${ctx[0]}"
   # Lock the original file and keep its inode: Docker bind-mounts the file itself.
   exec 9< "$f" || return 1
   flock -n 9 || { err "Конфиг nginx сейчас меняется другим процессом."; return 1; }
   context="$(_node_http_tool prepare "$work/inspect.json" "$work/nginx.conf")" || return 1
+  mapfile -t ctx <<<"$context"; sni="${ctx[1]}"; state="${ctx[2]:-open}"
   if ! cmp -s "$f" "$work/nginx.conf"; then
     mkdir -p "$backup_base" || return 1
     backup="$(mktemp -d "${backup_base}/http-XXXXXXXX")" || return 1
@@ -2201,15 +2225,22 @@ block_http_hardening() (
     docker exec "$ngx" nginx -s reload || return 1
   fi
   for attempt in 1 2 3; do
-    if _node_http_probe "$sni"; then good=1; break; fi
+    # Сразу после reload старые воркеры ещё держат прежние сокеты: ошибки — только у последней попытки.
+    if [ "$attempt" -lt 3 ]; then
+      if _node_http_probe "$sni" 2>/dev/null; then good=1; break; fi
+    elif _node_http_probe "$sni"; then good=1; break; fi
     sleep 1
   done
   [ "$good" -eq 1 ] || { err "Локальная проверка HTTP/TLS/HSTS не прошла."; return 1; }
-  # Keep a verified nginx config even if the firewall update fails; report failure.
+  # Keep a verified nginx config even if the registry update fails; report failure.
   armed=0
-  _node_http_open_port || { err "nginx настроен, но открыть 80/tcp не удалось. Повторите пункт j."; return 1; }
-  ok "${sni}: HTTP 301, TLS 1.2/1.3 и HSTS проверены локально."
-  info "Повторите внешнюю проверку vpn-hub.pro: доступность 80 также зависит от фаервола хостера."
+  if [ "$state" = closed ]; then
+    _node_http_close_port || { err "nginx настроен, но убрать 80/tcp из реестра не удалось. Повторите пункт j."; return 1; }
+    ok "${sni}: TLS 1.2/1.3 и HSTS проверены, 80/tcp закрыт — по IP имя не узнать."
+    info "Проверка vpn-hub.pro отметит закрытый 80 — так задумано."
+  else
+    ok "${sni}: TLS 1.2/1.3 и HSTS проверены; 80/tcp остаётся (ACME или другой сайт), домен заглушки он не называет."
+  fi
 )
 
 # ----- 9) location в nginx ноды (общий upsert для XHTTP/gRPC) -----
@@ -6965,6 +6996,17 @@ _audit_camouflage() {
   rm -f "$body"
 }
 
+# 80/tcp по голому IP не должен называть домен заглушки: сканер узнаёт имя, а по имени — все адреса пула.
+_audit_port80_name() {
+  local loc
+  loc="$(curl --noproxy '*' -s -m 5 -o /dev/null -w '%{redirect_url}' http://127.0.0.1/ 2>/dev/null)" || loc=""
+  case "$loc" in
+    ""|http://127.0.0.1*|https://127.0.0.1*) _a_ok "80/tcp по IP домен заглушки не называет" ;;
+    *) _a_warn "80/tcp по голому IP переадресует на ${loc} — имя пула узнаёт любой сканер"
+       _a_fix "Закрыть 80/tcp, оставить HTTPS + HSTS (пункт j)" 0 block_http_hardening ;;
+  esac
+}
+
 # Сертификат маскировки и XHTTP/gRPC: срок, что именно отдаёт nginx, и живо ли
 # продление (certbot + Cloudflare DNS-01). Глобальный ключ Cloudflare ловим заранее:
 # продление с ним падает (9103 Unknown X-Auth-Key), а видно это только в день истечения.
@@ -7113,6 +7155,7 @@ if [ -f "$f" ]; then
       if [ -S /dev/shm/nginx.sock ]; then _a_ok "Фолбэк Reality → nginx.sock на месте"
       else _a_fail "Reality отдаёт фолбэк в /dev/shm/nginx.sock, а сокета нет — маскировка сломана"; fi
       _audit_camouflage "$f"
+      _audit_port80_name
     fi
     while read -r sock; do
       if [ -S "$sock" ]; then _a_ok "nginx → ${sock}: инбаунд слушает"
@@ -8442,7 +8485,7 @@ NF_INSTALL_STEPS=(
   "7|Логи ноды|block_logs|"
   "check|Нода на связи: Xray на 443 и маскировка|_install_node_check|"
   "h|Свой API-сайт вместо заглушки|_install_site|_install_ask_site"
-  "j|HTTP 301 + HSTS|block_http_hardening|"
+  "j|HTTPS + HSTS, 80 закрыт|block_http_hardening|"
   "11|Beszel: агент|_install_beszel|_install_ask_beszel"
   "a|Аудит ноды|_install_audit|_install_ask_audit"
 )
@@ -8695,15 +8738,12 @@ _install_ipv6_off() {
   _fix_disable_ipv6
 }
 
-# 80/tcp — сразу в реестр: его откроет этот же protect, и «j» не будет пересобирать фаервол.
 _install_protect() {
   info "Защита: ЕДИНЫЙ фаервол nftables (na_filter) + CrowdSec + блоклисты. Один владелец — без ufw."
   warn "В конце спрошу, работает ли вход в новом окне: без «да» фаервол через 5 мин удалится сам."
   _protect_save
   fw_load
   fw_set SSH_PORT "$(detect_ssh_port 2>/dev/null || echo "${SSH_PORT:-22}")"
-  fw_set EXTRA_TCP "$(_merge_ports "${EXTRA_TCP:-}" 80)"
-  info "80/tcp добавлен в реестр заранее — под редирект на HTTPS (пункт j)."
   apply_firewall
 }
 
@@ -8950,7 +8990,7 @@ ${BOLD}${CYN}══════════════════════�
    ${BOLD}${CYN} 8)${RST} XHTTP           ${GRY}— location в nginx${RST}
    ${BOLD}${GRN} r)${RST} gRPC            ${GRY}— location в nginx (сокет xrgrpc)${RST}
    ${BOLD}${GRN} h)${RST} Свой API-сайт   ${GRY}— 7 вариантов на выбор, полная замена сайта с бэкапом${RST}
-   ${BOLD}${GRN} j)${RST} HTTP + HSTS     ${GRY}— 301 на 80, TLS 1.2/1.3, HSTS, открыть 80/tcp${RST}
+   ${BOLD}${GRN} j)${RST} HTTPS + HSTS    ${GRY}— TLS 1.2/1.3, HSTS; 80 закрыт: имя пула по IP не узнать${RST}
    ${BOLD}${CYN} 9)${RST} nginx → ${WHT}${NGINX_TARGET}${RST}       ${GRY}— CVE-2026-123007: nginx ноды и nginx на хосте + запрет SCTP${RST}
    ${BOLD}${CYN}10)${RST} Перезапуск контейнеров  ${GRY}— стек ноды или все на хосте${RST}
    ${BOLD}${GRN} t)${RST} Версия ноды     ${GRY}— откат remnanode на нужную версию или возврат на latest${RST}
@@ -9036,7 +9076,7 @@ menu() {
         g|G) run_block "Блок РФ-госсетей" block_govblock ;;
         r|R) run_block "gRPC" block_grpc ;;
         h|H) run_block "Свой API-сайт вместо заглушки" block_camouflage ;;
-        j|J) run_block "HTTP 301 + HSTS" block_http_hardening ;;
+        j|J) run_block "HTTPS + HSTS, 80 закрыт" block_http_hardening ;;
         n|N) run_block "SSH-уведомления" block_ssh_notify ;;
         b|B) run_block "Бэкап конфигов" block_backup ;;
         u|U) run_block "Обновить списки сетей" block_update_lists ;;

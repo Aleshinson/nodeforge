@@ -64,11 +64,13 @@ class HttpHardeningTests(unittest.TestCase):
     def assert_ok(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_installer_config_gets_redirect_hsts_and_both_tls_versions(self):
-        self.assert_ok(self.prepare())
+    def test_installer_config_gets_hsts_and_both_tls_versions_without_http(self):
+        result = self.prepare()
+        self.assert_ok(result)
+        self.assertEqual(result.stdout.split()[-1], 'closed')
         conf = self.candidate.read_text()
-        self.assertIn('return 301 https://de.example.org$request_uri;', conf)
-        self.assertIn('listen 80;', conf)
+        self.assertNotIn('listen 80', conf)
+        self.assertNotIn('return 301', conf)
         self.assertNotIn('ssl_protocols TLSv1.3;', conf)
         self.assertIn('ssl_protocols TLSv1.2 TLSv1.3;', conf)
         # A location with its own add_header does not inherit the server header.
@@ -93,18 +95,51 @@ class HttpHardeningTests(unittest.TestCase):
         conf = self.candidate.read_text()
         self.assertIn('X-Test "a;{b}";', conf)
         self.assertTrue(conf.rstrip().endswith('}'))
-        self.assertEqual(conf.count('listen 80;'), 1)
+        self.assertEqual(conf.count('listen 80;'), 0)
 
-    def test_existing_http_redirect_keeps_acme_challenge(self):
-        acme = 'location /.well-known/acme-challenge/ { root /var/www/acme; }'
+    ACME = 'location /.well-known/acme-challenge/ { root /var/www/acme; }'
+    REDIRECT = ('\nserver {\n    listen 80;\n    server_name de.example.org;\n'
+                '    location / { return 301 https://de.example.org$request_uri; }\n}\n')
+
+    def test_http_server_with_acme_keeps_acme_and_stops_naming_the_domain(self):
         self.conf.write_text(CONFIG + '\nserver { listen 80; server_name de.example.org;\n'
-                             + acme + '\nlocation / { return 302 https://$host$request_uri; }\n}\n')
-        self.assert_ok(self.prepare())
+                             + self.ACME + '\nlocation / { return 302 https://$host$request_uri; }\n}\n')
+        result = self.prepare()
+        self.assert_ok(result)
+        self.assertEqual(result.stdout.split()[-1], 'open')
         conf = self.candidate.read_text()
         self.assertEqual(conf.count('listen 80;'), 1)
-        self.assertIn(acme, conf)
+        self.assertIn(self.ACME, conf)
         self.assertNotIn('return 302', conf)
-        self.assertIn('return 301 https://de.example.org$request_uri;', conf)
+        self.assertIn('location / { return 444; }', conf)
+
+    def test_redirect_only_http_server_is_removed(self):
+        self.conf.write_text(CONFIG + self.REDIRECT)
+        result = self.prepare()
+        self.assert_ok(result)
+        self.assertEqual(result.stdout.split()[-1], 'closed')
+        conf = self.candidate.read_text()
+        self.assertNotIn('listen 80', conf)
+        self.assertNotIn('$request_uri', conf)
+        self.assertIn('ssl_reject_handshake on;', conf)
+        self.assertTrue(conf.endswith('}\n'))
+        self.conf.write_text(conf)
+        self.assert_ok(self.prepare())
+        self.assertEqual(self.candidate.read_text(), conf)
+
+    def test_other_http_server_naming_the_domain_is_rejected(self):
+        config = CONFIG + 'server { listen 80 default_server; server_name _; return 301 https://de.example.org$request_uri; }\n'
+        self.conf.write_text(config)
+        self.assertNotEqual(self.prepare().returncode, 0)
+        self.assertEqual(self.conf.read_text(), config)
+
+    def test_other_http_site_without_the_domain_stays_open(self):
+        other = 'server { listen 80; server_name other.example.org; return 301 https://$host$request_uri; }'
+        self.conf.write_text(CONFIG + other + '\n')
+        result = self.prepare()
+        self.assert_ok(result)
+        self.assertEqual(result.stdout.split()[-1], 'open')
+        self.assertIn(other, self.candidate.read_text())
 
     def test_existing_hsts_is_updated_without_duplicate(self):
         self.conf.write_text(CONFIG.replace('index index.html;',
@@ -131,10 +166,12 @@ class HttpHardeningTests(unittest.TestCase):
         self.assertNotEqual(self.prepare().returncode, 0)
         self.assertEqual(self.conf.read_text(), CONFIG)
 
-    def test_localhost_only_http_listener_is_not_reported_as_public(self):
+    def test_localhost_only_http_listener_is_left_alone(self):
         self.conf.write_text(CONFIG + '\nserver { listen 127.0.0.1:80; server_name de.example.org; }')
         result = self.prepare()
-        self.assertNotEqual(result.returncode, 0)
+        self.assert_ok(result)
+        self.assertEqual(result.stdout.split()[-1], 'closed')
+        self.assertIn('listen 127.0.0.1:80;', self.candidate.read_text())
 
     def test_adding_hsts_keeps_inherited_http_headers(self):
         config = CONFIG.replace('    add_header X-Robots-Tag "noindex" always;\n', '')
@@ -159,16 +196,18 @@ docker() {
   esac
 }
 _node_http_probe() { echo PROBE >&2; return "$PROBE_RC"; }
-_node_http_open_port() { echo FIREWALL >&2; return "$FIREWALL_RC"; }
+_node_http_close_port() { echo FIREWALL >&2; return "$FIREWALL_RC"; }
 set -e
 block_http_hardening "$BACKUPS"
 ''', self.inspect, self.base / 'backups', nginx_rc, reload_rc, probe_rc, firewall_rc)
 
     def test_transaction_preserves_inode_and_backs_up_before_reload(self):
         inode = self.conf.stat().st_ino
-        self.assert_ok(self.transaction())
+        result = self.transaction()
+        self.assert_ok(result)
         self.assertEqual(self.conf.stat().st_ino, inode)
-        self.assertIn('listen 80;', self.conf.read_text())
+        self.assertNotIn('listen 80', self.conf.read_text())
+        self.assertIn('FIREWALL', result.stderr)
         backups = list((self.base / 'backups').glob('http-*/nginx.conf'))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_text(), CONFIG)
@@ -185,10 +224,18 @@ block_http_hardening "$BACKUPS"
         result = self.transaction(firewall_rc=1)
         self.assertNotEqual(result.returncode, 0)
 
+    def test_registry_is_kept_while_port_80_still_serves_acme(self):
+        self.conf.write_text(CONFIG + '\nserver { listen 80; server_name de.example.org;\n'
+                             + self.ACME + '\nlocation / { return 301 https://de.example.org$request_uri; }\n}\n')
+        result = self.transaction()
+        self.assert_ok(result)
+        self.assertNotIn('FIREWALL', result.stderr)
+        self.assertIn('return 444;', self.conf.read_text())
+
     def test_probe_checks_real_status_headers_and_exact_tls_versions(self):
         headers = self.base / 'headers.txt'
         script = '''
-HEADERS="$1" CURL_RC="$2"
+HEADERS="$1" CURL_RC="$2" HTTP="$3"
 curl() {
   echo "CURL:$*" >&2
   local output url
@@ -197,32 +244,38 @@ curl() {
     shift
   done
   if [[ "$url" = http://* ]]; then
-    printf 'HTTP/1.1 301 Moved Permanently\\r\\nLocation: https://de.example.org/\\r\\n' > "$output"
-  else
-    cp "$HEADERS" "$output"
+    [ "$HTTP" != closed ] || return 7
+    printf 'HTTP/1.1 301 Moved Permanently\\r\\nLocation: %s\\r\\n' "$HTTP" > "$output"
+    return 0
   fi
+  cp "$HEADERS" "$output"
   return "$CURL_RC"
 }
 _node_http_probe de.example.org
 '''
         headers.write_text('HTTP/1.1 200 OK\nStrict-Transport-Security: max-age=31536000\n')
-        result = self.bash(script, headers, 0)
+        result = self.bash(script, headers, 0, 'closed')
         self.assert_ok(result)
+        self.assertIn('http://127.0.0.1/', result.stderr)
         self.assertIn('--tlsv1.2 --tls-max 1.2', result.stderr)
         self.assertIn('--tlsv1.3 --tls-max 1.3', result.stderr)
         self.assertIn('--resolve de.example.org:443:127.0.0.1', result.stderr)
+        self.assert_ok(self.bash(script, headers, 0, 'https://127.0.0.1/'))
+        self.assertNotEqual(self.bash(script, headers, 0, 'https://de.example.org/').returncode, 0)
         for response, rc in [('HTTP/1.1 200 OK\n', 0),
                              ('HTTP/1.1 200 OK\nStrict-Transport-Security: max-age=0\n', 0),
                              ('HTTP/1.1 200 OK\nStrict-Transport-Security: max-age=31536000\n', 60)]:
             headers.write_text(response)
-            self.assertNotEqual(self.bash(script, headers, rc).returncode, 0)
+            self.assertNotEqual(self.bash(script, headers, rc, 'closed').returncode, 0)
 
-    def test_temporary_redirect_is_not_accepted(self):
+    def test_http_location_naming_the_domain_is_rejected(self):
         headers = self.base / 'headers.txt'
-        for code in ('200', '302', '308'):
-            headers.write_text(f'HTTP/1.1 {code} Response\nLocation: https://de.example.org/\n')
-            result = self.bash('_node_http_tool headers "$1" http de.example.org', headers)
-            self.assertNotEqual(result.returncode, 0)
+        for location, good in (('https://de.example.org/', False), ('https://de.example.org:443/x', False),
+                               ('https://127.0.0.1/', True), ('', True)):
+            with self.subTest(location=location):
+                headers.write_text('HTTP/1.1 301 Response\n' + (f'Location: {location}\n' if location else ''))
+                result = self.bash('_node_http_tool headers "$1" http de.example.org', headers)
+                self.assertEqual(result.returncode == 0, good, result.stderr)
 
     def test_apply_firewall_propagates_installer_failure(self):
         result = self.bash('''
@@ -273,19 +326,41 @@ fw_verify
 ''', failure)
             self.assertNotEqual(result.returncode, 0, failure)
 
-    def test_port_registration_preserves_existing_ports_and_panel_access(self):
+    def test_closing_port_80_keeps_other_ports_and_panel_access(self):
         registry = self.base / 'firewall.env'
-        registry.write_text('EXTRA_TCP="8443"\nPANEL_IPS="100.64.0.10"\nNODE_PORT="2222"\n')
+        registry.write_text('EXTRA_TCP="80,8443"\nPANEL_IPS="100.64.0.10"\nNODE_PORT="2222"\n')
         result = self.bash('''
 FW_ENV="$1"
 fw_init() { :; }
 nft() { [ "$*" = 'list table inet na_filter' ]; }
 ufw() { echo 'Status: inactive'; }
-apply_firewall() { fw_load; printf 'PORTS:%s NODE:%s PANEL:%s' "$EXTRA_TCP" "$NODE_PORT" "$PANEL_IPS"; }
-_node_http_open_port
+apply_firewall() { echo APPLY; }
+_node_http_close_port
 ''', registry)
         self.assert_ok(result)
-        self.assertIn('PORTS:80,8443 NODE:2222 PANEL:100.64.0.10', result.stdout)
+        self.assertNotIn('APPLY', result.stdout)
+        text = registry.read_text()
+        self.assertIn('EXTRA_TCP="8443"', text)
+        self.assertIn('PANEL_IPS="100.64.0.10"', text)
+        self.assertIn('NODE_PORT="2222"', text)
+
+    def test_audit_flags_port_80_that_names_the_domain(self):
+        script = '''
+LOC="$1"
+curl() { printf '%s' "$LOC"; }
+_a_ok() { echo "OK:$*"; }
+_a_warn() { echo "WARN:$*"; }
+_a_fix() { echo "FIX:$3"; }
+_audit_port80_name
+'''
+        named = self.bash(script, 'https://de.example.org/')
+        self.assertIn('WARN:', named.stdout)
+        self.assertIn('FIX:block_http_hardening', named.stdout)
+        for location in ('', 'https://127.0.0.1/'):
+            with self.subTest(location=location):
+                result = self.bash(script, location)
+                self.assertIn('OK:', result.stdout)
+                self.assertNotIn('FIX:', result.stdout)
 
     def test_menu_dispatches_http_hardening(self):
         result = self.bash('''
