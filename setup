@@ -901,24 +901,8 @@ services:
 EOF
 }
 
-# location XHTTP: путь $1 → сокет XHTTP-инбаунда. stream-one/stream-up nginx отдаёт Xray
-# через gRPC-прокси (h2c), часовые таймауты — чтобы тихие долгие соединения внутри XHTTP
-# не рвались на 5-й минуте.
-_xhttp_location_text() {
-  cat <<EOF
-    location /${1}/ {
-        grpc_pass grpc://unix:/dev/shm/xrxh.socket;
-        grpc_set_header Host \$host;
-        grpc_read_timeout 1h;
-        grpc_send_timeout 1h;
-        client_max_body_size 0;
-        client_body_timeout 1h;
-    }
-EOF
-}
-
-# nginx.conf маскировки: домен $1, сертификат $2. В сервере домена сразу стоит
-# location XHTTP — нода готова, как только вход XHTTP включат в панели.
+# nginx.conf маскировки: домен $1, сертификат $2. XHTTP-путей в нём нет: XHTTP — вход Xray
+# с Reality на сокете, nginx в нём не участвует (см. README, «XHTTP Reality»).
 _node_nginx_text() {
   local domain="$1" cert="$2"
   cat <<'EOF'
@@ -952,7 +936,6 @@ server {
     index index.html;
     add_header X-Robots-Tag "noindex, nofollow, noarchive, nosnippet, noimageindex" always;
 
-$(_xhttp_location_text xhttppath)
 }
 
 server {
@@ -2309,18 +2292,67 @@ else
   fi
 }
  
-# ----- 9a) XHTTP (location в nginx ноды) -----
+# ----- 9a) XHTTP: убрать старый TLS-путь из nginx ноды -----
+# XHTTP теперь — вход Xray с Reality на сокете, к нему ведёт цепочка RAW → XHTTP Reality → nginx.sock;
+# nginx ему не нужен. Старый вариант по TLS — location с `grpc_pass grpc://unix:/dev/shm/<имя>.socket` —
+# отвечает зондам подписью XHTTP-входа Xray (400 + X-Padding), поэтому пункт его убирает.
+# gRPC (`grpc_pass unix:/dev/shm/xrgrpc.socket`, без grpc://) не трогает.
+
+# Пути старого TLS-XHTTP в nginx.conf $1: строка «путь<TAB>сокет» на каждый location.
+_xhttp_tls_paths() {
+  awk '
+    function cnt(s, ch,   n,i){ n=0; for(i=1;i<=length(s);i++) if(substr(s,i,1)==ch) n++; return n }
+    depth == 0 && match($0, /location[[:space:]]+\/[A-Za-z0-9_-]+\/[[:space:]]*\{/) {
+      p = substr($0, RSTART, RLENGTH); sub(/^location[[:space:]]+\//, "", p); sub(/\/[[:space:]]*\{$/, "", p)
+      depth = cnt($0, "{") - cnt($0, "}"); sock = ""
+      if (depth <= 0) depth = 0
+      next
+    }
+    depth > 0 {
+      if (match($0, /grpc_pass[[:space:]]+grpc:\/\/unix:\/dev\/shm\/[^;[:space:]]+\.socket/)) {
+        sock = substr($0, RSTART, RLENGTH); sub(/.*unix:/, "", sock)
+      }
+      depth += cnt($0, "{") - cnt($0, "}")
+      if (depth <= 0) { if (sock != "") print p "\t" sock; depth = 0 }
+    }' "$1"
+}
+
 block_xhttp() {
-  local path block
-  while true; do
-    ask path "XHTTP-путь (без слешей)" "xhttppath"
-    if [[ "$path" =~ ^[A-Za-z0-9_-]+$ ]]; then break; fi
-    warn "Путь может содержать только латиницу, цифры, дефис и подчёркивание (без слешей, пробелов и спецсимволов)."
+  local f ngx bak tmp line p sock state
+  local -a found=() paths=()
+  require_node || return 1
+  f="$(_node_nginx_conf)"
+  if [ ! -f "$f" ]; then warn "${f} не найден."; return 1; fi
+  mapfile -t found < <(_xhttp_tls_paths "$f")
+  if [ "${#found[@]}" -eq 0 ]; then
+    ok "Старого TLS-пути XHTTP в ${f} нет — убирать нечего."
+    return 0
+  fi
+  for line in "${found[@]}"; do
+    p="${line%%$'\t'*}"; sock="${line#*$'\t'}"
+    if [ -S "$sock" ]; then state="вход ещё слушает — убирать, когда клиенты переедут"; else state="входа уже нет"; fi
+    if confirm "Убрать location /${p}/ → ${sock} (${state})?"; then paths+=("$p"); fi
   done
- 
-  # Пустая строка перед блоком — как в шаблоне установки.
-  block="$(printf '\n'; _xhttp_location_text "$path")"
-  nginx_upsert_location "$path" "$block"
+  if [ "${#paths[@]}" -eq 0 ]; then info "Ничего не выбрано — nginx не тронут."; return 0; fi
+
+  ngx="$(_nginx_container)"
+  if [ -z "$ngx" ]; then warn "Не нашёл nginx-контейнер — nginx не тронут."; return 1; fi
+  bak="${f}.bak-xhttp-$(date +%Y%m%d-%H%M%S)"
+  cp -a "$f" "$bak"
+  tmp="$(mktemp)"
+  cp "$f" "$tmp"
+  for p in "${paths[@]}"; do _nginx_strip_location "$p" "$tmp" > "${tmp}.n" && mv "${tmp}.n" "$tmp"; done
+  # Тем же файлом (inode): nginx.conf примонтирован в контейнер, новый файл тот бы не увидел.
+  cat "$tmp" > "$f"
+  rm -f "$tmp"
+  # reload, а не restart: Reality отдаёт чужих в nginx.sock, без nginx рвутся и RAW-клиенты.
+  if docker exec "$ngx" nginx -t >/dev/null 2>&1 && docker exec "$ngx" nginx -s reload >/dev/null 2>&1; then
+    ok "Убрано: $(printf '/%s/ ' "${paths[@]}")— nginx перечитал конфиг без остановки (копия: ${bak})."
+  else
+    cat "$bak" > "$f"
+    err "nginx -t не прошёл — вернул ${f} из копии ${bak}."
+    return 1
+  fi
 }
  
 # ----- 9b) gRPC (location в nginx ноды) -----
@@ -7157,10 +7189,15 @@ if [ -f "$f" ]; then
       _audit_camouflage "$f"
       _audit_port80_name
     fi
+    while IFS=$'	' read -r p sock; do
+      # Старый XHTTP по TLS: на зонд отвечает подписью XHTTP-входа Xray. Сам не убираем —
+      # клиенты могут ещё сидеть на нём; пункт 8 спросит и уберёт.
+      _a_warn "nginx: старый TLS-путь XHTTP /${p}/ → ${sock} узнаётся зондом; XHTTP теперь вход с Reality — убрать пунктом 8, когда клиенты переедут"
+    done < <(_xhttp_tls_paths "$f")
     while read -r sock; do
       if [ -S "$sock" ]; then _a_ok "nginx → ${sock}: инбаунд слушает"
       else
-        # Заготовка под XHTTP/gRPC: сокет появится, когда вход включат в панели (нода
+        # Заготовка под gRPC: сокет появится, когда вход включат в панели (нода
         # перестроит Xray, nginx перезапускать не нужно). location не трогаем.
         info "nginx → ${sock}: инбаунда пока нет — заготовка, location оставлен"
       fi
@@ -8987,7 +9024,7 @@ ${BOLD}${CYN}══════════════════════�
  ${BOLD}${MAG}Настройка ноды${RST}${GRY}:${RST}
    ${BOLD}${CYN} 6)${RST} RU-блокировка   ${GRY}— RU geoip/geosite + bind-mount + cron${RST}
    ${BOLD}${CYN} 7)${RST} Логи ноды       ${GRY}— logrotate + zstd${RST}
-   ${BOLD}${CYN} 8)${RST} XHTTP           ${GRY}— location в nginx${RST}
+   ${BOLD}${CYN} 8)${RST} XHTTP           ${GRY}— убрать старый TLS-путь из nginx${RST}
    ${BOLD}${GRN} r)${RST} gRPC            ${GRY}— location в nginx (сокет xrgrpc)${RST}
    ${BOLD}${GRN} h)${RST} Свой API-сайт   ${GRY}— 7 вариантов на выбор, полная замена сайта с бэкапом${RST}
    ${BOLD}${GRN} j)${RST} HTTPS + HSTS    ${GRY}— TLS 1.2/1.3, HSTS; 80 закрыт: имя пула по IP не узнать${RST}
@@ -9029,7 +9066,7 @@ ${BOLD}${CYN}══════════════════════�
    ${BOLD}${YLW} i)${RST} ${WHT}Полная установка${RST} ${GRY}— d → все вопросы сразу → 1 IPv6 2 3 4 5 6 7 → нода на связи → h j 11 → a → reboot${RST}
    ${BOLD}${YLW}16)${RST} ① До ребута       ${GRY}(1 + 2)  → потом reboot${RST}
    ${BOLD}${YLW}17)${RST} ② Поднять ноду    ${GRY}(4 + 5)${RST}
-   ${BOLD}${YLW}18)${RST} ③ Настроить ноду  ${GRY}(6 + 7 + 8)${RST}
+   ${BOLD}${YLW}18)${RST} ③ Настроить ноду  ${GRY}(6 + 7)${RST}
    ${BOLD}${YLW}19)${RST} ④ Защита + Beszel ${GRY}(3 + 11)${RST}
    ${BOLD}${RED} 0)${RST} ${RED}Выход${RST}
 ${GRY}──────────────────────────────────────────────────────────────${RST}
@@ -9090,8 +9127,7 @@ menu() {
         17) run_block "netbird" block_netbird
             run_block "remnanode" block_remnanode ;;
         18) run_block "RU-блокировка" block_rublock
-            run_block "Логи ноды" block_logs
-            run_block "XHTTP" block_xhttp ;;
+            run_block "Логи ноды" block_logs ;;
         19) run_block "Защита (node-accelerator)" block_protect
             run_block "Beszel: агент" block_beszel_agent ;;
         0) log "Выход."; exit 0 ;;

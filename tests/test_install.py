@@ -477,25 +477,72 @@ class OwnNodeTests(BashCase):
             {"Type": "bind", "Source": str(site), "Destination": "/var/www/html"}]}]))
         return node, inspect
 
-    def test_nginx_template_has_the_xhttp_location(self):
+    def test_nginx_template_has_no_xhttp_location(self):
+        # XHTTP теперь — вход с Reality на сокете; nginx в нём не участвует, путь в шаблоне выдавал бы ноду зонду
         node, _ = self.stack()
         text = (node / "nginx.conf").read_text()
-        block = text[text.index("    location /xhttppath/ {"):]
-        block = block[:block.index("    }") + 5]
-        for line in ("grpc_pass grpc://unix:/dev/shm/xrxh.socket;", "grpc_set_header Host $host;",
-                     "grpc_read_timeout 1h;", "grpc_send_timeout 1h;", "client_max_body_size 0;", "client_body_timeout 1h;"):
-            self.assertIn(line, block)
-        # location — в сервере домена, а не в заглушке default_server
-        self.assertLess(text.index("location /xhttppath/"), text.index("default_server"))
-        self.assertGreater(text.index("location /xhttppath/"), text.index("server_name " + DOMAIN))
+        self.assertNotIn("grpc_pass grpc://unix:", text)
+        self.assertNotIn("xhttppath", text)
 
-    def test_item_8_inserts_the_same_location_as_the_template(self):
-        out = self.base / "block.txt"
-        result = self.bash('OUT="$1"; ask() { printf -v "$1" "%s" "$3"; }; '
-                           'nginx_upsert_location() { printf "%s" "$2" > "$OUT"; }; block_xhttp; '
-                           'printf "%s" "$(_xhttp_location_text xhttppath)" > "$OUT.tpl"', out)
+    OLD_XHTTP = NL.join([
+        "server {",
+        "    server_name " + DOMAIN + ";",
+        "    listen unix:/dev/shm/nginx.sock ssl proxy_protocol;",
+        "",
+        "    location /xhttppath/ {",
+        "        grpc_pass grpc://unix:/dev/shm/xrxh.socket;",
+        "        grpc_set_header Host $host;",
+        "        grpc_read_timeout 1h;",
+        "    }",
+        "",
+        "    location /grpc/ {",
+        "            grpc_pass unix:/dev/shm/xrgrpc.socket;",
+        "    }",
+        "}",
+        ""])
+
+    def item_8(self, answers, nginx_t_rc=0):
+        conf = self.base / "nginx.conf"
+        calls = self.base / "docker.log"
+        put(conf, self.OLD_XHTTP)
+        inode = conf.stat().st_ino
+        result = self.bash(
+            'CONF="$1" CALLS="$2" RC="$3"; require_node() { :; }; _node_nginx_conf() { echo "$CONF"; }; '
+            '_nginx_container() { echo remnawave-nginx; }; '
+            'docker() { echo "$*" >> "$CALLS"; case "$*" in *"nginx -t"*) return "$RC";; esac; return 0; }; block_xhttp',
+            conf, calls, nginx_t_rc, stdin=answers)
+        return conf, calls, inode, result
+
+    def test_xhttp_tls_paths_lists_only_old_xhttp(self):
+        conf = self.base / "nginx.conf"
+        put(conf, self.OLD_XHTTP)
+        result = self.bash('_xhttp_tls_paths "$1"', conf)
         self.assert_ok(result)
-        self.assertEqual(out.read_text(), NL + Path(str(out) + ".tpl").read_text())
+        self.assertEqual(result.stdout, "xhttppath	/dev/shm/xrxh.socket" + NL)
+
+    def test_item_8_removes_old_xhttp_and_keeps_grpc(self):
+        conf, calls, inode, result = self.item_8("y" + NL)
+        self.assert_ok(result)
+        text = conf.read_text()
+        self.assertNotIn("xhttppath", text)
+        self.assertNotIn("xrxh.socket", text)
+        self.assertIn("location /grpc/ {", text)
+        self.assertEqual(conf.stat().st_ino, inode)   # файл примонтирован в контейнер: писать на месте
+        self.assertIn("nginx -s reload", calls.read_text())
+        self.assertNotIn("restart", calls.read_text())
+        self.assertTrue(list(self.base.glob("nginx.conf.bak-xhttp-*")))
+
+    def test_item_8_answer_no_changes_nothing(self):
+        conf, calls, _, result = self.item_8("n" + NL)
+        self.assert_ok(result)
+        self.assertEqual(conf.read_text(), self.OLD_XHTTP)
+        self.assertFalse(calls.exists())
+
+    def test_item_8_restores_file_when_nginx_test_fails(self):
+        conf, calls, _, result = self.item_8("y" + NL, nginx_t_rc=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(conf.read_text(), self.OLD_XHTTP)
+        self.assertNotIn("nginx -s reload", calls.read_text())
 
     def test_audit_never_removes_a_stub_location(self):
         result = self.bash('declare -F _fix_dead_location >/dev/null && echo FOUND || echo GONE')
