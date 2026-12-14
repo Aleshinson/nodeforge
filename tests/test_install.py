@@ -92,9 +92,9 @@ class FullInstallTests(BashCase):
         self.answers = self.base / "nodeforge" / "install.answers"
         self.log = self.base / "steps.log"
 
-    def install(self, answers, **flags):
+    def install(self, answers, extra="", **flags):
         script = ('NF_INSTALL_STATE="$1"; NF_INSTALL_ANSWERS="$2"; LOG="$3"; '
-                  + "".join(f"{k}=1; " for k in flags) + STEPS + "block_install")
+                  + "".join(f"{k}=1; " for k in flags) + STEPS + extra + "block_install")
         result = self.bash(script, self.state, self.answers, self.log, stdin=NL.join(answers) + NL)
         self.assert_ok(result)
         return result
@@ -182,6 +182,13 @@ class FullInstallTests(BashCase):
         self.assertEqual(self.steps()[-1], "_install_netbird")
         self.assertEqual(self.state.read_text().split(), ["4", "own"])
         self.assertTrue(self.answers.exists())
+
+    def test_step_stops_at_its_first_failing_command(self):
+        # 14.12: no Cloudflare token, yet the node step went on and wrote the stack without a certificate.
+        self.install(["y", "2", "y", "0"],
+                     extra='_install_netbird() { record _install_netbird; false; echo "STEP:after_false" >> "$LOG"; }; ')
+        self.assertNotIn("after_false", self.steps())
+        self.assertEqual(self.state.read_text().split(), ["4", "own"])
 
     def test_declined_resume_can_start_over(self):
         self.state.parent.mkdir(parents=True)

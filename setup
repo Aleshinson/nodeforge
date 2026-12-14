@@ -8915,7 +8915,10 @@ block_install() {
     printf '%s %s\n' "$id" "$NF_INSTALL_NODE" > "$NF_INSTALL_STATE"
     echo
     info "Установка: шаг $((i + 1)) из ${total}."
-    if ! run_block "$name" "$fn"; then
+    # Простой командой, не в if/!/||: там bash молча гасит set -e и в подоболочке run_block,
+    # и упавшая команда не останавливает шаг (14.12: без токена Cloudflare нода встала без сертификата).
+    run_block "$name" "$fn"
+    if [ "$?" -ne 0 ]; then
       read -rp "Шаг не прошёл: r — повторить, s — пропустить, 0 — остановить [r]: " ans
       case "$ans" in
         s|S|ы|Ы) ;;
